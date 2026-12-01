@@ -3810,7 +3810,24 @@ public final class ChatStore {
             let response = try decoder.decode(AnyCodable.self, from: data)
             if let key = response["sessionKey"]?.stringValue,
                !SessionKeyMatcher.matches(key, item.sessionKey) { throw ArtifactTransferError.invalid }
-            bytes = try ArtifactTransferPolicy.fileBytes(response)
+            if gatewayMethods.contains("sessions.files.assets"),
+               let file = response["file"], file["previewKind"]?.stringValue == "unsupported",
+               let mime = file["mimeType"]?.stringValue,
+               ["audio/", "video/", "image/"].contains(where: mime.hasPrefix),
+               let size = file["size"]?.intValue {
+                try ArtifactTransferPolicy.validateSize(size, expected: item.sizeBytes)
+                let name = (path as NSString).lastPathComponent
+                guard let ref = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics), !ref.isEmpty else {
+                    throw ArtifactTransferError.invalid
+                }
+                let payload = try await client.request(method: "sessions.files.assets",
+                    params: ["sessionKey": item.sessionKey, "path": path, "refs": [ref]], timeoutMs: 60000)
+                try assertTransferCurrent(generation)
+                bytes = try ArtifactTransferPolicy.mediaBytes(decoder.decode(AnyCodable.self, from: payload),
+                                                              ref: ref, mime: mime, size: size)
+            } else {
+                bytes = try ArtifactTransferPolicy.fileBytes(response)
+            }
         }
         try assertTransferCurrent(generation)
         let fileCache = self.deliverableFiles.scoped(to: gatewayURL)
