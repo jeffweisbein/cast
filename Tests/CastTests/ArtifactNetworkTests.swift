@@ -25,6 +25,13 @@ private final class ArtifactTestProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class ArtifactNetworkTests: XCTestCase {
+    func testUnsupportedVideoCanUseCompleteSessionMediaButNotMismatchedBytes() throws {
+        let payload = Data(#"{"assets":[{"ref":"clip.mp4","mimeType":"video/mp4","content":"AAEC"}]}"#.utf8)
+        let response = try JSONDecoder().decode(AnyCodable.self, from: payload)
+        XCTAssertEqual(try ArtifactTransferPolicy.mediaBytes(response, ref: "clip.mp4", mime: "video/mp4", size: 3), Data([0,1,2]))
+        XCTAssertThrowsError(try ArtifactTransferPolicy.mediaBytes(response, ref: "other.mp4", mime: "video/mp4", size: 3))
+        XCTAssertThrowsError(try ArtifactTransferPolicy.mediaBytes(response, ref: "clip.mp4", mime: "video/mp4", size: 2))
+    }
     private func config() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ArtifactTestProtocol.self]
