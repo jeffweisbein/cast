@@ -884,6 +884,21 @@ private struct RailPinFrames: PreferenceKey {
 }
 
 enum ChatArtwork {
+    static func thumbnail(from source: CGImageSource) throws -> Data {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128
+        ]
+        let data = NSMutableData()
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileReadCorruptFile) }
+        return data as Data
+    }
+
     static func key(workspace: String, session: String) -> String {
         "cast.railIcon." + Data(workspace.utf8).base64EncodedString() + "." + Data(session.utf8).base64EncodedString()
     }
@@ -911,6 +926,32 @@ enum ChatArtwork {
             return Image(decorative: cg, scale: 1)
         }
         return asset(category: category, title: title).map { Image($0) }
+    }
+}
+
+struct ChatPhotoPicker: ViewModifier {
+    let iconKey: String?
+    @Binding var isPresented: Bool
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var importFailed = false
+
+    func body(content: Content) -> some View {
+        content
+        .photosPicker(isPresented: $isPresented, selection: $selectedPhoto, matching: .images)
+        .task(id: selectedPhoto) {
+            guard let photo = selectedPhoto, let iconKey else { return }
+            do {
+                guard let bytes = try await photo.loadTransferable(type: Data.self),
+                      let source = CGImageSourceCreateWithData(bytes as CFData, nil)
+                else { throw CocoaError(.fileReadCorruptFile) }
+                try Task.checkCancellation()
+                UserDefaults.standard.set(try ChatArtwork.thumbnail(from: source), forKey: iconKey)
+            } catch {
+                if !Task.isCancelled { importFailed = true }
+            }
+            if !Task.isCancelled { selectedPhoto = nil }
+        }
+        .alert("Couldn’t read that photo", isPresented: $importFailed) { Button("OK", role: .cancel) {} }
     }
 }
 
@@ -944,7 +985,7 @@ private struct RailChatButton: View {
     @AppStorage private var customIcon: Data
     @State private var choosingIcon = false
     @State private var choosingPhoto = false
-    @State private var selectedPhoto: PhotosPickerItem?
+    private let iconKey: String
     @State private var importFailed = false
 
     init(workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, action: @escaping () -> Void) {
@@ -953,6 +994,7 @@ private struct RailChatButton: View {
         self.selected = selected
         self.unread = unread
         self.action = action
+        self.iconKey = ChatArtwork.key(workspace: workspace, session: row.key)
         _customIcon = AppStorage(wrappedValue: Data(), ChatArtwork.key(workspace: workspace, session: row.key))
     }
 
@@ -998,27 +1040,14 @@ private struct RailChatButton: View {
                 Button("Use automatic icon", systemImage: "arrow.counterclockwise") { customIcon = Data() }
             }
         }
-        .photosPicker(isPresented: $choosingPhoto, selection: $selectedPhoto, matching: .images)
-        .task(id: selectedPhoto) {
-            guard let photo = selectedPhoto else { return }
-            do {
-                guard let bytes = try await photo.loadTransferable(type: Data.self),
-                      let source = CGImageSourceCreateWithData(bytes as CFData, nil)
-                else { throw CocoaError(.fileReadCorruptFile) }
-                try Task.checkCancellation()
-                customIcon = try Self.thumbnail(from: source)
-            } catch {
-                if !Task.isCancelled { importFailed = true }
-            }
-            if !Task.isCancelled { selectedPhoto = nil }
-        }
+        .modifier(ChatPhotoPicker(iconKey: iconKey, isPresented: $choosingPhoto))
         .fileImporter(isPresented: $choosingIcon, allowedContentTypes: [.image]) { result in
             do {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw CocoaError(.fileReadCorruptFile) }
-                customIcon = try Self.thumbnail(from: source)
+                customIcon = try ChatArtwork.thumbnail(from: source)
             } catch {
                 if (error as NSError).code != NSUserCancelledError { importFailed = true }
             }
@@ -1033,20 +1062,7 @@ private struct RailChatButton: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private static func thumbnail(from source: CGImageSource) throws -> Data {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 128
-        ]
-        let data = NSMutableData()
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
-        else { throw CocoaError(.fileReadCorruptFile) }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileReadCorruptFile) }
-        return data as Data
-    }
+
 }
 
 /// Opens the unread notifications panel, which lists every chat carrying unread state (across

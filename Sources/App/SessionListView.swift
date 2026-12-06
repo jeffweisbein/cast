@@ -47,6 +47,8 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         self.navigationFooter = navigationFooter()
     }
 
+    @State private var iconPhotoKey: String?
+    @State private var choosingIconPhoto = false
     @State private var managing = false
     @State private var renaming: SessionRow?
     @State private var renameText = ""
@@ -95,6 +97,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
             store.dismissChatCleanup()
         }
+        .modifier(ChatPhotoPicker(iconKey: iconPhotoKey, isPresented: $choosingIconPhoto))
         .sheet(isPresented: $managing) { ManagePersonalChatsView(store: store) }
         .sheet(isPresented: $store.newPersonalChatPresented) { NewPersonalChatView(store: store) }
         .alert("Rename chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -234,7 +237,14 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
             ForEach(pinned + other) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) }
         } else {
             if !pinned.isEmpty {
-                Section("Pinned") { ForEach(pinned) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) } }
+                Section("Pinned") {
+                    ForEach(pinned) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) }
+                        .onMove(perform: query.isEmpty && workFilter == .all ? { offsets, destination in
+                            guard offsets.count == 1, let from = offsets.first else { return }
+                            let to = destination > from ? destination - 1 : destination
+                            store.movePinnedChat(pinned[from].key, by: to - from)
+                        } : nil)
+                }
             }
             if !other.isEmpty {
                 Section(PersonalChatOrder.sectionTitle(otherChatsOrder, hasPinned: !pinned.isEmpty)) {
@@ -329,6 +339,10 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                 .disabled(workFilter != .all)
             Button("Move down", systemImage: "arrow.down") { store.movePinnedChat(row.key, by: 1) }
                 .disabled(workFilter != .all)
+        }
+        Button("Choose icon from Photos…", systemImage: "photo.on.rectangle") {
+            iconPhotoKey = ChatArtwork.key(workspace: store.profile.id, session: row.key)
+            choosingIconPhoto = true
         }
         Button("Rename", systemImage: "pencil") { renameText = store.chatTitle(row); renaming = row }
         Button(store.isSessionMuted(row.key) ? "Unmute" : "Mute", systemImage: "bell.slash") { store.setSessionMuted(!store.isSessionMuted(row.key), sessionKey: row.key) }
