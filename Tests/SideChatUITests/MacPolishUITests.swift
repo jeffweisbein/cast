@@ -106,6 +106,17 @@ final class MacPolishUITests: XCTestCase {
                        "A hold without movement must not pop the icon dialog on the Mac")
     }
 
+    func testSidebarMouseDragReordersPinnedRows() {
+        let app = self.launch()
+        defer { app.terminate() }
+        let first = self.row(app, self.cast)
+        let second = self.row(app, self.cackles)
+        XCTAssertLessThan(first.frame.midY, second.frame.midY)
+        first.press(forDuration: 0.05, thenDragTo: second)
+        let swapped = NSPredicate { _, _ in first.frame.midY > second.frame.midY }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: swapped, object: app)], timeout: 5), .completed)
+    }
+
     func testRailMouseDragReordersButWheelOnlyScrolls() {
         let app = self.launch(extraArguments: ["--long-rail-fixture"])
         defer { app.terminate() }
