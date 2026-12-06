@@ -159,64 +159,55 @@ struct WorkspaceContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     #if os(macOS)
-    @AppStorage("sidebar.tools.expanded") private var toolsExpanded = false
+    /// Mac stand-ins for the iOS Needs You and Results tabs: the same views, one sheet away.
+    @State private var showingResults = false
+    /// Needs You's "results ready" link swaps sheets; the second waits for the first to go.
+    @State private var pendingResultsAfterNeedsYou = false
 
-    private var workspaceTools: some View {
-        DisclosureGroup(isExpanded: self.$toolsExpanded) {
-            VStack(spacing: 0) {
-                Button {
-                    self.showingNeedsYou = true
-                } label: {
-                    HStack {
-                        Label("All attention items", systemImage: "hand.raised")
-                        Spacer()
-                        Text("\(self.store.attentionItems.count)").monospacedDigit()
-                    }.padding(.vertical, 9)
-                }.buttonStyle(.plain)
-                HStack {
-                    Button("Search", systemImage: "magnifyingglass") { showingSearch = true }
-                        .keyboardShortcut("k", modifiers: .command)
-                    Spacer()
-                    Button("Tasks", systemImage: "checklist") { showingTasks = true }
-                }.buttonStyle(.plain).padding(.bottom, 9)
-                Button("Activity", systemImage: "waveform.path.ecg") { showingActivity = true }
-                    .buttonStyle(.plain).frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 9)
-                Button("Deliverables", systemImage: "tray.full") { self.showingDeliverables = true }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 9)
-                Button {
-                    showingDownloads = true
-                } label: {
-                    HStack {
-                        Label("Downloads", systemImage: "arrow.down.circle")
-                        if store.downloads.activeCount > 0 { Text("\(store.downloads.activeCount)").monospacedDigit() }
-                    }
-                }.buttonStyle(.plain).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 9)
+    /// One quiet row under the header replaces the old "Tools" disclosure and the
+    /// "Status & updates" footer: the two destinations that carry counts stay visible, the
+    /// rest folds into More (the same contents as the iOS More menu).
+    private var macDestinations: some View {
+        let needsYou = CastNavigationCounts.needsYou(self.store.workAttentionItems(at: Date()))
+        let results = CastNavigationCounts.results(self.store.resultArtifactCounts)
+        return HStack(spacing: 6) {
+            MacDestinationButton(title: "Needs You", systemImage: "hand.raised", count: needsYou,
+                                 id: "sidebar-needs-you", help: "Questions, approvals and failures (⇧⌘A)") {
+                self.showingNeedsYou = true
             }
-            .padding(.top, 4)
-        } label: {
-            HStack(spacing: 8) {
-                Text("Tools").font(.subheadline.weight(.semibold))
-                Spacer(minLength: 4)
-                if !self.toolsExpanded, !self.store.attentionItems.isEmpty {
-                    Label("\(self.store.attentionItems.count)", systemImage: "hand.raised.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .accessibilityLabel("\(self.store.attentionItems.count) items need you")
-                }
-                if !self.toolsExpanded, self.store.downloads.activeCount > 0 {
-                    Label("\(self.store.downloads.activeCount)", systemImage: "arrow.down.circle")
-                        .font(.caption)
-                        .accessibilityLabel("\(self.store.downloads.activeCount) active downloads")
-                }
+            MacDestinationButton(title: "Results", systemImage: "square.grid.2x2", count: results,
+                                 id: "sidebar-results", help: "Files, images and pull requests to review") {
+                self.showingResults = true
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            Spacer(minLength: 0)
+            self.moreMenu
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 4)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    /// What the app menu can do in this window. Rebuilt with the view so titles, pinned
+    /// chats and the busy state stay current; see `CastWorkspaceCommands`.
+    private var commandActions: CastWorkspaceCommandActions {
+        let pinned = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }
+        let titles = Dictionary(pinned.map { ($0.key, self.store.chatTitle($0)) }, uniquingKeysWith: { first, _ in first })
+        return CastWorkspaceCommandActions(
+            newChat: { self.store.newPersonalChatPresented = true },
+            search: { self.showingSearch = true },
+            needsYou: { self.showingNeedsYou = true },
+            results: { self.showingResults = true },
+            toggleRail: { self.setWritingRail(!self.writingRail) },
+            railTitle: self.writingRail ? "Show Sidebar" : "Collapse Sidebar to Rail",
+            pinned: PinnedShortcut.targets(pinned.map(\.key)).map { (key: $0, title: titles[$0] ?? $0) },
+            selectPinned: { self.store.selectFromSidebar($0) },
+            // A second sheet can't stack on the first; menu items wait until it closes.
+            isPresentingSheet: self.isPresentingSheet)
+    }
+
+    private var isPresentingSheet: Bool {
+        self.showingNotificationCenter || self.showingActivity || self.showingNeedsYou || self.showingResults
+            || self.showingDeliverables || self.showingDownloads || self.showingStatus || self.showingSearch
+            || self.showingTasks || self.showingPairing || self.store.newPersonalChatPresented
     }
     #endif
 
@@ -240,7 +231,10 @@ struct WorkspaceContentView: View {
         }
     }
 
-    private var railShortcut: some View {
+    /// iOS keeps ⌘\ on a hidden button (hardware keyboards); the Mac binds it in the
+    /// View menu instead (`CastWorkspaceCommands`), so it works whatever has focus.
+    @ViewBuilder private var railShortcut: some View {
+        #if os(iOS)
         Button(self.writingRail ? "Show Sidebar" : "Collapse Sidebar to Rail") {
             self.setWritingRail(!self.writingRail)
         }
@@ -249,6 +243,7 @@ struct WorkspaceContentView: View {
         .opacity(0)
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
+        #endif
     }
 
     private var showsComposer: Bool {
@@ -318,18 +313,20 @@ struct WorkspaceContentView: View {
                         ConnectionStatusView(store: store, showsWhenHealthy: false)
                     }
                 #else
+                // Same header as the iPad sidebar (mark, workspace, connection), then one
+                // destinations row; the chat list starts right after.
                 VStack(spacing: 0) {
-                    WorkspaceSwitcher(
+                    WorkspaceSidebarHeader(
+                        store: self.store,
+                        collapseToRail: { self.setWritingRail(true) },
                         manager: self.manager,
-                        showingPairing: self.$showingPairing,
-                        collapseToRail: { self.setWritingRail(true) })
-                    Divider()
-                    self.workspaceTools
+                        showingPairing: self.$showingPairing)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .padding(.bottom, 4)
+                    self.macDestinations
                     Divider()
                     SessionListView(store: self.store, showActivity: { self.showingActivity = true }, showNeedsYou: { self.showingNeedsYou = true })
-                    Divider()
-                    Button("Status & updates", systemImage: "info.circle") { self.showingStatus = true }
-                        .buttonStyle(.plain).padding(10)
                 }
                 #endif
             }
@@ -361,18 +358,23 @@ struct WorkspaceContentView: View {
             self.detailColumn
                 .safeAreaInset(edge: .leading, spacing: 0) {
                     if self.showsRail {
+                        #if os(iOS)
                         WorkspaceRail(
                             store: self.store,
                             expand: { self.setWritingRail(false) },
                             search: { self.showingSearch = true },
-                            showNeedsYou: {
-                                #if os(iOS)
-                                self.tab = .needsYou
-                                #else
-                                self.showingNeedsYou = true
-                                #endif
-                            })
+                            showNeedsYou: { self.tab = .needsYou })
                         .transition(.move(edge: .leading).combined(with: .opacity))
+                        #else
+                        // No tab bar on the Mac, so the rail carries the Results entry too.
+                        WorkspaceRail(
+                            store: self.store,
+                            expand: { self.setWritingRail(false) },
+                            search: { self.showingSearch = true },
+                            showNeedsYou: { self.showingNeedsYou = true },
+                            showResults: { self.showingResults = true })
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                        #endif
                     }
                 }
         }
@@ -404,6 +406,13 @@ struct WorkspaceContentView: View {
         .modifier(SideChatInspector(store: self.store, isPresented: self.sideChatPresentation))
         #if os(macOS)
         .toolbar { self.macToolbar }
+        // New chat is presented from the window, not the sidebar: in rail mode the sidebar
+        // is collapsed and a sheet attached there would never appear (⌘N, placeholder).
+        .sheet(isPresented: Binding(get: { self.store.newPersonalChatPresented },
+                                    set: { self.store.newPersonalChatPresented = $0 })) {
+            NewPersonalChatView(store: self.store)
+        }
+        .focusedSceneValue(\.castWorkspaceCommands, self.commandActions)
         #endif
     }
 
@@ -424,19 +433,8 @@ struct WorkspaceContentView: View {
                 ChatView(store: self.store, showsComposer: self.showsComposer, showingSideChat: self.sideChatPresentation)
                 #endif
             } else {
-                #if os(iOS)
+                // Same quiet pinned shortcuts + New chat on iPad and Mac.
                 ChatDetailPlaceholder(store: self.store)
-                #else
-                ContentUnavailableView {
-                    Label {
-                        Text("Pick a conversation")
-                    } icon: {
-                        CastBrandMark(size: 56)
-                    }
-                } description: {
-                    Text("Create a chat or keep an existing conversation from Manage Chats.")
-                }
-                #endif
             }
     }
 
@@ -451,14 +449,7 @@ struct WorkspaceContentView: View {
                 }
                 .badge(self.store.notificationRecords.lazy.filter { $0.state == .failed }.count)
             }
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    self.showingActivity = true
-                } label: {
-                    Label("Activity", systemImage: "waveform.path.ecg")
-                }
-                .help("Recent tasks, failures, and scheduled run history")
-            }
+            // Activity lives in the sidebar More menu only; a second toolbar copy was noise.
             ToolbarItem(placement: .automatic) {
                 ConnectionBadge(workspaceName: self.store.profile.name, state: self.store.connectionState)
             }
@@ -468,15 +459,17 @@ struct WorkspaceContentView: View {
     }
     #endif
 
-    #if os(iOS)
     /// Everything that used to live in the sidebar "Tools" disclosure, minus Needs You and
-    /// Deliverables, which are now tabs.
+    /// Deliverables, which are now tabs (iOS) or the destinations row (Mac).
     private var moreMenu: some View {
         Menu {
+            #if os(iOS)
+            // The Mac sidebar header already carries the workspace menu.
             Menu("Workspace", systemImage: "square.stack") {
                 WorkspaceMenuItems(manager: self.manager, showingPairing: self.$showingPairing)
             }
             Divider()
+            #endif
             Button("Search", systemImage: "magnifyingglass") { self.showingSearch = true }
             Button("Tasks", systemImage: "checklist") { self.showingTasks = true }
             Button("Activity", systemImage: "waveform.path.ecg") { self.showingActivity = true }
@@ -490,12 +483,26 @@ struct WorkspaceContentView: View {
             }
             Button("Status & updates", systemImage: "info.circle") { self.showingStatus = true }
         } label: {
+            #if os(iOS)
             Label("More", systemImage: "ellipsis")
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
+            #else
+            Label("More", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+            #endif
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Search, tasks, activity, downloads and status")
+        #endif
+        .accessibilityLabel("More")
         .accessibilityIdentifier("chats-more-menu")
     }
+
+    #if os(iOS)
 
     /// Hardware-keyboard shortcuts for items that moved into the More menu.
     private var keyboardShortcuts: some View {
@@ -512,6 +519,20 @@ struct WorkspaceContentView: View {
     #endif
 
     private var sheets: WorkspaceSheets {
+        #if os(macOS)
+        WorkspaceSheets(
+            store: self.store,
+            showingDownloads: self.$showingDownloads,
+            showingSearch: self.$showingSearch,
+            showingTasks: self.$showingTasks,
+            showingNeedsYou: self.$showingNeedsYou,
+            showingStatus: self.$showingStatus,
+            showingDeliverables: self.$showingDeliverables,
+            showingNotificationCenter: self.$showingNotificationCenter,
+            showingActivity: self.$showingActivity,
+            showingResults: self.$showingResults,
+            pendingResultsAfterNeedsYou: self.$pendingResultsAfterNeedsYou)
+        #else
         WorkspaceSheets(
             store: self.store,
             showingDownloads: self.$showingDownloads,
@@ -522,6 +543,7 @@ struct WorkspaceContentView: View {
             showingDeliverables: self.$showingDeliverables,
             showingNotificationCenter: self.$showingNotificationCenter,
             showingActivity: self.$showingActivity)
+        #endif
     }
 }
 
@@ -536,13 +558,45 @@ private struct WorkspaceSheets: ViewModifier {
     @Binding var showingDeliverables: Bool
     @Binding var showingNotificationCenter: Bool
     @Binding var showingActivity: Bool
+    #if os(macOS)
+    @Binding var showingResults: Bool
+    @Binding var pendingResultsAfterNeedsYou: Bool
+    #endif
 
     func body(content: Content) -> some View {
         content
             .sheet(isPresented: $showingDownloads) { DeliverablesView(store: store, startsWithDownloads: true) }
             .sheet(isPresented: $showingSearch) { OperationsSearchView(store: store) }
             .sheet(isPresented: $showingTasks) { TasksView(store: store) }
+            #if os(macOS)
+            // The iOS Needs You and Results tabs, as sheets. Opening a conversation selects it
+            // first and then dismisses, so the chat is already there when the sheet slides away.
+            .sheet(isPresented: $showingNeedsYou, onDismiss: {
+                guard pendingResultsAfterNeedsYou else { return }
+                pendingResultsAfterNeedsYou = false
+                showingResults = true
+            }) {
+                MacSheetChrome(title: "Needs You", id: "needs-you-sheet", dismiss: { showingNeedsYou = false }) {
+                    NeedsYouTab(store: store, openConversation: { key in
+                        store.selectFromSidebar(key)
+                        showingNeedsYou = false
+                    }, showResults: {
+                        pendingResultsAfterNeedsYou = true
+                        showingNeedsYou = false
+                    })
+                }
+            }
+            .sheet(isPresented: $showingResults) {
+                MacSheetChrome(title: "Results", id: "results-sheet", dismiss: { showingResults = false }) {
+                    ResultsLibraryView(store: store, openConversation: { key in
+                        store.selectFromSidebar(key)
+                        showingResults = false
+                    })
+                }
+            }
+            #else
             .sheet(isPresented: $showingNeedsYou) { NeedsYouView(store: store) }
+            #endif
             .sheet(isPresented: $showingStatus) { CastStatusView(store: store) }
             .sheet(isPresented: $showingDeliverables) { DeliverablesView(store: store) }
             .sheet(isPresented: $showingNotificationCenter) { OperationsNotificationCenterView(store: store) }
@@ -550,12 +604,161 @@ private struct WorkspaceSheets: ViewModifier {
     }
 }
 
-#if os(iOS)
-/// Regular-width empty detail (iPad, large landscape phones): quiet pinned shortcuts and New
-/// chat instead of an empty greeting. Opening a chat stays an explicit tap, so read state is
-/// never changed just by launching.
+#if os(macOS)
+/// Sheet frame for views built as iOS tabs (their own NavigationStack, no Done button): a
+/// title bar with Done (Esc) so the sheet can always be dismissed with mouse or keyboard.
+struct MacSheetChrome<Content: View>: View {
+    let title: String
+    let id: String
+    let dismiss: () -> Void
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(self.title).font(.headline)
+                Spacer()
+                Button("Done", action: self.dismiss)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier(self.id + "-done")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            Divider()
+            self.content
+        }
+        .frame(minWidth: 620, idealWidth: 720, minHeight: 520, idealHeight: 640)
+        .accessibilityIdentifier(self.id)
+    }
+}
+
+/// A sidebar destination with a count: a compact pill, brand-tinted only when it has items.
+private struct MacDestinationButton: View {
+    let title: String
+    let systemImage: String
+    let count: Int
+    let id: String
+    let help: String
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: self.action) {
+            HStack(spacing: 5) {
+                Image(systemName: self.count > 0 ? self.systemImage + ".fill" : self.systemImage)
+                    .foregroundStyle(self.count > 0 ? AnyShapeStyle(CastBrand.accent) : AnyShapeStyle(.secondary))
+                Text(self.title)
+                if self.count > 0 {
+                    Text("\(self.count)")
+                        .font(.caption.weight(.bold)).monospacedDigit()
+                        .foregroundStyle(CastBrand.onAccent)
+                        .padding(.horizontal, 5)
+                        .background(Capsule().fill(CastBrand.accent))
+                }
+            }
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 7)
+                .fill(self.hovered ? AnyShapeStyle(CastBrand.selectionFill) : AnyShapeStyle(.quaternary.opacity(0.5))))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { self.hovered = $0 }
+        .help(self.help)
+        .accessibilityLabel(self.title)
+        .accessibilityValue(self.count > 0 ? "\(self.count)" : "")
+        .accessibilityIdentifier(self.id)
+    }
+}
+
+/// Everything the menu bar may do in the focused workspace window. Published from
+/// `WorkspaceContentView` with `focusedSceneValue`, so shortcuts no longer depend on a
+/// button that happens to be in the view tree (a collapsed disclosure or a hidden sidebar
+/// used to swallow ⌘K and ⌘N).
+struct CastWorkspaceCommandActions {
+    var newChat: () -> Void
+    var search: () -> Void
+    var needsYou: () -> Void
+    var results: () -> Void
+    var toggleRail: () -> Void
+    var railTitle: String
+    /// Pinned chats in rail order, already capped at `PinnedShortcut.limit`.
+    var pinned: [(key: String, title: String)]
+    var selectPinned: (String) -> Void
+    var isPresentingSheet: Bool
+}
+
+private struct CastWorkspaceCommandsKey: FocusedValueKey {
+    typealias Value = CastWorkspaceCommandActions
+}
+
+extension FocusedValues {
+    var castWorkspaceCommands: CastWorkspaceCommandActions? {
+        get { self[CastWorkspaceCommandsKey.self] }
+        set { self[CastWorkspaceCommandsKey.self] = newValue }
+    }
+}
+
+/// App menu commands for the workspace window. ⌘F stays with ChatView's Find bar.
+/// Lives here rather than in CastApp.swift because the UI-test fixture app compiles this
+/// file but not CastApp, and can adopt the same commands.
+struct CastWorkspaceCommands: Commands {
+    @FocusedValue(\.castWorkspaceCommands) private var actions
+
+    private var idle: CastWorkspaceCommandActions? {
+        self.actions.flatMap { $0.isPresentingSheet ? nil : $0 }
+    }
+
+    var body: some Commands {
+        // Replaces File › New Window: ⌘N means a new chat here, as in Messages or Mail.
+        CommandGroup(replacing: .newItem) {
+            Button("New Chat") { self.idle?.newChat() }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(self.idle == nil)
+        }
+        CommandGroup(after: .sidebar) {
+            Button(self.actions?.railTitle ?? "Collapse Sidebar to Rail") { self.actions?.toggleRail() }
+                .keyboardShortcut("\\", modifiers: .command)
+                .disabled(self.actions == nil)
+        }
+        CommandMenu("Chats") {
+            Button("Search…") { self.idle?.search() }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(self.idle == nil)
+            Button("Needs You") { self.idle?.needsYou() }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(self.idle == nil)
+            Button("Results") { self.idle?.results() }
+                .disabled(self.idle == nil)
+            if let pinned = self.idle?.pinned, !pinned.isEmpty {
+                Divider()
+                ForEach(Array(pinned.enumerated()), id: \.element.key) { index, chat in
+                    if let key = PinnedShortcut.keyEquivalent(forIndex: index) {
+                        Button(chat.title) { self.idle?.selectPinned(chat.key) }
+                            .keyboardShortcut(key, modifiers: .command)
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+/// Regular-width empty detail (iPad, large landscape phones, the Mac): quiet pinned shortcuts
+/// and New chat instead of an empty greeting. Opening a chat stays an explicit tap, so read
+/// state is never changed just by launching.
 struct ChatDetailPlaceholder: View {
     let store: ChatStore
+
+    /// Mouse rows don't need the 44-pt touch target.
+    private var rowHeight: CGFloat {
+        #if os(macOS)
+        34
+        #else
+        44
+        #endif
+    }
 
     var body: some View {
         let pinned = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }.prefix(6)
@@ -570,13 +773,22 @@ struct ChatDetailPlaceholder: View {
                                 Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary)
                                 Text(self.store.chatTitle(row)).lineLimit(1)
                                 Spacer()
+                                #if os(macOS)
+                                // The Chats menu binds ⌘1…⌘9 to the same pinned order.
+                                if let index = pinned.firstIndex(where: { $0.key == row.key }),
+                                   let hint = PinnedShortcut.label(forIndex: index - pinned.startIndex) {
+                                    Text(hint).font(.caption).monospacedDigit().foregroundStyle(.tertiary)
+                                }
+                                #else
                                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                                #endif
                             }
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
+                            .frame(minHeight: self.rowHeight)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("placeholder-pinned-" + row.key)
                         if row.key != pinned.last?.key { Divider().padding(.leading, 14) }
                     }
                 }
@@ -584,16 +796,18 @@ struct ChatDetailPlaceholder: View {
                 .frame(maxWidth: 360)
             }
             Button { self.store.newPersonalChatPresented = true } label: {
-                Label("New chat", systemImage: "square.and.pencil").frame(minWidth: 44, minHeight: 44)
+                Label("New chat", systemImage: "square.and.pencil").frame(minWidth: 44, minHeight: self.rowHeight)
             }
                 .buttonStyle(.bordered)
+                .accessibilityIdentifier("placeholder-new-chat")
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-/// Workspace choice, pairing, setup and diagnostics, shown from the Chats title menu.
+/// Workspace choice, pairing, setup and diagnostics, shown from the Chats title menu (iOS)
+/// or the sidebar header's workspace name (Mac).
 private struct WorkspaceMenuItems: View {
     @ObservedObject var manager: WorkspaceManager
     @Binding var showingPairing: Bool
@@ -612,77 +826,6 @@ private struct WorkspaceMenuItems: View {
         ShareLink(item: CastLifecycleDiagnostics.diagnosticsExportURL(), preview: SharePreview("Cast Diagnostics")) {
             Label("Export diagnostics…", systemImage: "square.and.arrow.up")
         }
-    }
-}
-#endif
-
-struct WorkspaceSwitcher: View {
-    @ObservedObject var manager: WorkspaceManager
-    @Binding var showingPairing: Bool
-    var collapseToRail: (() -> Void)? = nil
-    @State private var showingUnreadInbox = false
-
-    var body: some View {
-        HStack(spacing: 10) {
-            CastBrandMark(size: 22)
-            Menu {
-                ForEach(self.manager.profiles) { profile in
-                    Button {
-                        self.manager.select(profile.id)
-                    } label: {
-                        Label(profile.name, systemImage: profile.id == self.manager.selectedWorkspaceID ? "checkmark.circle.fill" : "circle")
-                    }
-                }
-                Divider()
-                Button("Pair workspace…", systemImage: "qrcode.viewfinder") { self.showingPairing = true }
-                Button("Cast setup & privacy…", systemImage: "questionmark.circle") {
-                    self.manager.presentOnboarding()
-                }
-                ShareLink(
-                    item: CastLifecycleDiagnostics.diagnosticsExportURL(),
-                    preview: SharePreview("Cast Diagnostics"))
-                {
-                    Label("Export diagnostics…", systemImage: "square.and.arrow.up")
-                }
-            } label: {
-                Text(self.manager.selectedStore.profile.name)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel("Workspace, \(self.manager.selectedStore.profile.name)")
-            Spacer()
-            if self.manager.unreadSessionCount > 0 {
-                AggregateUnreadButton(count: self.manager.unreadSessionCount) {
-                    self.showingUnreadInbox = true
-                }
-                #if os(macOS)
-                .popover(isPresented: self.$showingUnreadInbox, arrowEdge: .bottom) {
-                    UnreadInboxView(manager: self.manager, isPresented: self.$showingUnreadInbox)
-                }
-                #else
-                .sheet(isPresented: self.$showingUnreadInbox) {
-                    UnreadInboxView(manager: self.manager, isPresented: self.$showingUnreadInbox)
-                }
-                #endif
-            }
-            if !self.manager.selectedStore.approvals.isEmpty {
-                Label("\(self.manager.selectedStore.approvals.count)", systemImage: "checkmark.shield.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .accessibilityLabel("\(self.manager.selectedStore.approvals.count) pending approvals")
-            }
-            if let collapseToRail {
-                Button(action: collapseToRail) {
-                    Image(systemName: "sidebar.squares.left").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Collapse sidebar to a rail for writing (⌘\\)")
-                .accessibilityLabel("Collapse sidebar to rail")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 }
 
@@ -706,11 +849,16 @@ enum WorkspaceRailState {
 }
 
 /// Regular-width sidebar header: the Cast mark, the workspace and its connection state, and
-/// the way into writing mode. Workspace switching stays in the title menu.
-#if os(iOS)
+/// the way into writing mode. On iOS workspace switching stays in the title menu; the Mac has
+/// no title menu, so the workspace name itself opens it, and unread/approval badges sit here.
 struct WorkspaceSidebarHeader: View {
     let store: ChatStore
     let collapseToRail: () -> Void
+    #if os(macOS)
+    @ObservedObject var manager: WorkspaceManager
+    @Binding var showingPairing: Bool
+    @State private var showingUnreadInbox = false
+    #endif
 
     private var connection: (text: String, color: Color) {
         switch self.store.connectionState {
@@ -722,42 +870,99 @@ struct WorkspaceSidebarHeader: View {
         }
     }
 
+    private var connectionRow: some View {
+        HStack(spacing: 5) {
+            Circle().fill(self.connection.color).frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(self.connection.text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             CastBrandMark(size: 36)
+            #if os(iOS)
             VStack(alignment: .leading, spacing: 2) {
                 Text(self.store.profile.name)
                     .font(.headline)
                     .lineLimit(1)
-                HStack(spacing: 5) {
-                    Circle().fill(self.connection.color).frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-                    Text(self.connection.text)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                self.connectionRow
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("\(self.store.profile.name), \(self.connection.text)")
+            #else
+            VStack(alignment: .leading, spacing: 2) {
+                // AppKit menus flatten rich labels, so only the name is the menu button; the
+                // connection line stays a plain view under it.
+                Menu {
+                    WorkspaceMenuItems(manager: self.manager, showingPairing: self.$showingPairing)
+                } label: {
+                    Text(self.store.profile.name).font(.headline).lineLimit(1)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Switch workspace, pair, or export diagnostics")
+                .accessibilityLabel("Workspace, \(self.store.profile.name)")
+                .accessibilityIdentifier("sidebar-workspace-menu")
+                self.connectionRow
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Connection, \(self.connection.text)")
+            }
+            #endif
             Spacer(minLength: 4)
+            #if os(macOS)
+            self.macBadges
+            #endif
             Button(action: self.collapseToRail) {
                 Image(systemName: "sidebar.squares.left")
+                    #if os(iOS)
                     .font(.system(size: 17))
                     .foregroundStyle(.secondary)
                     .frame(width: 44, height: 44)
+                    #else
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    #endif
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            #if os(iOS)
             .hoverEffect(.highlight)
+            #else
+            .help("Collapse sidebar to a rail for writing (⌘\\)")
+            #endif
             .accessibilityLabel("Collapse sidebar to rail")
             .accessibilityHint("Keeps pinned chats, search and new chat in a slim rail while you write.")
             .accessibilityIdentifier("sidebar-collapse-to-rail")
         }
         .padding(.vertical, 4)
     }
+
+    #if os(macOS)
+    /// Cross-workspace unread and this workspace's approvals, carried over from the old
+    /// Mac header so neither signal is lost.
+    @ViewBuilder private var macBadges: some View {
+        if self.manager.unreadSessionCount > 0 {
+            AggregateUnreadButton(count: self.manager.unreadSessionCount) {
+                self.showingUnreadInbox = true
+            }
+            .popover(isPresented: self.$showingUnreadInbox, arrowEdge: .bottom) {
+                UnreadInboxView(manager: self.manager, isPresented: self.$showingUnreadInbox)
+            }
+        }
+        if !self.store.approvals.isEmpty {
+            Label("\(self.store.approvals.count)", systemImage: "checkmark.shield.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(CastBrand.accent)
+                .accessibilityLabel("\(self.store.approvals.count) pending approvals")
+        }
+    }
+    #endif
 }
-#endif
 
 /// The collapsed sidebar: a slim, scrollable column of the actions a writer reaches for
 /// without leaving the keyboard canvas. Pinned chats show project icons or monograms; everything else
@@ -767,6 +972,8 @@ struct WorkspaceRail: View {
     let expand: () -> Void
     let search: () -> Void
     let showNeedsYou: () -> Void
+    /// Mac only: iOS reaches Results through its tab bar.
+    var showResults: (() -> Void)? = nil
     @ScaledMetric(relativeTo: .body) private var scaledWidth: CGFloat = 60
     @State private var showingNewChat = false
 
@@ -809,6 +1016,9 @@ struct WorkspaceRail: View {
                                 .accessibilityHidden(true)
                         }
                         .accessibilityValue("\(attention)")
+                }
+                if let showResults {
+                    self.railButton("Results", systemImage: "square.grid.2x2", id: "rail-results", action: showResults)
                 }
                 if !pinned.isEmpty {
                     Divider().frame(width: 28).padding(.vertical, 6)
@@ -868,7 +1078,11 @@ struct WorkspaceRail: View {
     private func finishPin(_ row: SessionRow, at y: CGFloat, displacement: CGFloat, pins: [SessionRow]) {
         movingPin = nil
         guard abs(displacement) >= 10 else {
+            // A touch hold is the only way to icon actions on iPad. A Mac mouse has the
+            // right-click menu, and a hold that didn't move was just a slow click.
+            #if os(iOS)
             iconMenuKey = row.key
+            #endif
             return
         }
         guard let from = pins.firstIndex(where: { $0.key == row.key }),
@@ -890,6 +1104,8 @@ struct WorkspaceRail: View {
         .buttonStyle(.plain)
         #if os(iOS)
         .hoverEffect(.highlight)
+        #else
+        .modifier(MacHoverHighlight())
         #endif
         .help(title)
         .accessibilityLabel(title)
@@ -900,12 +1116,40 @@ struct WorkspaceRail: View {
         let title = self.store.chatTitle(row)
         let selected = SessionKeyMatcher.matches(self.store.selectedSessionKey, row.key)
         let unread = self.store.unreadCount(for: row.key) > 0 || row.isUnread
+        let pinnedKeys = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }.map(\.key)
+        let position = pinnedKeys.firstIndex(of: row.key)
         return RailChatButton(workspace: store.profile.id, row: row, title: title, selected: selected, unread: unread, menuPresented: Binding(
-            get: { iconMenuKey == row.key }, set: { iconMenuKey = $0 ? row.key : nil })) {
+            get: { iconMenuKey == row.key }, set: { iconMenuKey = $0 ? row.key : nil }),
+            pinActions: RailPinActions(
+                canMoveUp: (position ?? 0) > 0,
+                canMoveDown: position.map { $0 < pinnedKeys.count - 1 } ?? false,
+                move: { offset in withAnimation { self.store.movePinnedChat(row.key, by: offset) } },
+                unpin: { withAnimation { self.store.toggleSessionPinned(row.key) } })) {
             self.store.selectFromSidebar(row.key)
         }
     }
 }
+
+/// The sidebar row's pin actions, offered from the rail's context menu too.
+struct RailPinActions {
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let move: (Int) -> Void
+    let unpin: () -> Void
+}
+
+#if os(macOS)
+/// Mouse hover feedback for rail buttons: the same soft brand fill a selected row uses.
+private struct MacHoverHighlight: ViewModifier {
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: 9).fill(self.hovered ? CastBrand.selectionFill : .clear))
+            .onHover { self.hovered = $0 }
+    }
+}
+#endif
 
 #if os(iOS)
 /// UIKit's discrete hold fails as soon as the finger starts swiping, leaving the scroll
@@ -1023,6 +1267,69 @@ struct ChatPhotoPicker: ViewModifier {
     }
 }
 
+/// Where a new chat icon comes from. Shared by rail pins and sidebar rows so both offer the
+/// same choices in the same order.
+enum ChatIconSource: Equatable {
+    case photos, files
+}
+
+/// The icon actions for one chat: Files first on the Mac (where images live in folders),
+/// Photos first on iOS; reset only when a custom icon exists.
+struct ChatIconMenuItems: View {
+    let choose: (ChatIconSource) -> Void
+    @AppStorage private var customIcon: Data
+
+    init(iconKey: String, choose: @escaping (ChatIconSource) -> Void) {
+        self.choose = choose
+        _customIcon = AppStorage(wrappedValue: Data(), iconKey)
+    }
+
+    var body: some View {
+        #if os(macOS)
+        Button("Choose from Files…", systemImage: "folder") { self.choose(.files) }
+        Button("Choose from Photos…", systemImage: "photo.on.rectangle") { self.choose(.photos) }
+        #else
+        Button("Choose from Photos…", systemImage: "photo.on.rectangle") { self.choose(.photos) }
+        Button("Choose from Files…", systemImage: "folder") { self.choose(.files) }
+        #endif
+        if !self.customIcon.isEmpty {
+            Button("Use automatic icon", systemImage: "arrow.counterclockwise") { self.customIcon = Data() }
+        }
+    }
+}
+
+/// Presents whichever picker a `ChatIconMenuItems` choice asked for and stores the
+/// thumbnail under `iconKey`. One instance can serve a whole list: set the key, then the source.
+struct ChatIconPicker: ViewModifier {
+    let iconKey: String?
+    @Binding var source: ChatIconSource?
+    @State private var importFailed = false
+
+    private func presenting(_ kind: ChatIconSource) -> Binding<Bool> {
+        Binding(get: { self.source == kind }, set: { if !$0, self.source == kind { self.source = nil } })
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(ChatPhotoPicker(iconKey: self.iconKey, isPresented: self.presenting(.photos)))
+            .fileImporter(isPresented: self.presenting(.files), allowedContentTypes: [.image]) { result in
+                guard let iconKey = self.iconKey else { return }
+                do {
+                    let url = try result.get()
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw CocoaError(.fileReadCorruptFile) }
+                    UserDefaults.standard.set(try ChatArtwork.thumbnail(from: source), forKey: iconKey)
+                } catch {
+                    if (error as NSError).code != NSUserCancelledError { self.importFailed = true }
+                }
+            }
+            .alert("Couldn’t read that image", isPresented: self.$importFailed) {
+                Button("OK", role: .cancel) {}
+            } message: { Text("Choose another image file.") }
+    }
+}
+
 struct ChatListArtwork: View {
     let title: String
     let category: String?
@@ -1050,31 +1357,41 @@ private struct RailChatButton: View {
     let selected: Bool
     let unread: Bool
     let action: () -> Void
+    let pinActions: RailPinActions
     @Binding var menuPresented: Bool
     @AppStorage private var customIcon: Data
-    @State private var choosingIcon = false
-    @State private var choosingPhoto = false
+    @State private var iconSource: ChatIconSource?
     private let iconKey: String
-    @State private var importFailed = false
 
-    init(workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, menuPresented: Binding<Bool>, action: @escaping () -> Void) {
+    init(workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, menuPresented: Binding<Bool>,
+         pinActions: RailPinActions, action: @escaping () -> Void) {
         self.row = row
         self.title = title
         self.selected = selected
         self.unread = unread
         self._menuPresented = menuPresented
+        self.pinActions = pinActions
         self.action = action
         self.iconKey = ChatArtwork.key(workspace: workspace, session: row.key)
         _customIcon = AppStorage(wrappedValue: Data(), ChatArtwork.key(workspace: workspace, session: row.key))
     }
 
-    @ViewBuilder private var iconActions: some View {
-            Button("Choose from Photos…", systemImage: "photo.on.rectangle") { choosingPhoto = true }
-            Button("Choose from Files…", systemImage: "folder") { choosingIcon = true }
-            if !customIcon.isEmpty {
-                Button("Use automatic icon", systemImage: "arrow.counterclockwise") { customIcon = Data() }
-            }
+    private var iconActions: some View {
+        ChatIconMenuItems(iconKey: iconKey) { iconSource = $0 }
     }
+
+    #if os(macOS)
+    /// Right-click is the Mac's whole pin menu: the sidebar row's pin actions, then icons.
+    @ViewBuilder private var contextActions: some View {
+        Button("Unpin", systemImage: "pin.slash", action: pinActions.unpin)
+        Button("Move up", systemImage: "arrow.up") { pinActions.move(-1) }
+            .disabled(!pinActions.canMoveUp)
+        Button("Move down", systemImage: "arrow.down") { pinActions.move(1) }
+            .disabled(!pinActions.canMoveDown)
+        Divider()
+        iconActions
+    }
+    #endif
 
     private var icon: Image? {
         ChatArtwork.image(custom: customIcon, category: row.category, title: title)
@@ -1110,27 +1427,13 @@ private struct RailChatButton: View {
         .buttonStyle(.plain)
         #if os(iOS)
         .hoverEffect(.highlight)
-        #endif
-        #if os(macOS)
-        .contextMenu { iconActions }
+        #else
+        .modifier(MacHoverHighlight())
+        .contextMenu { contextActions }
         #endif
         .confirmationDialog("Chat icon", isPresented: $menuPresented) { iconActions }
         .accessibilityAction(named: "Change icon") { menuPresented = true }
-        .modifier(ChatPhotoPicker(iconKey: iconKey, isPresented: $choosingPhoto))
-        .fileImporter(isPresented: $choosingIcon, allowedContentTypes: [.image]) { result in
-            do {
-                let url = try result.get()
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw CocoaError(.fileReadCorruptFile) }
-                customIcon = try ChatArtwork.thumbnail(from: source)
-            } catch {
-                if (error as NSError).code != NSUserCancelledError { importFailed = true }
-            }
-        }
-        .alert("Couldn’t read that image", isPresented: $importFailed) {
-            Button("OK", role: .cancel) {}
-        } message: { Text("Choose another image file.") }
+        .modifier(ChatIconPicker(iconKey: iconKey, source: $iconSource))
         .help(title)
         .accessibilityLabel(title)
         .accessibilityValue(unread ? "Unread" : "")
