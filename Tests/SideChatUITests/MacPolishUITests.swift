@@ -10,9 +10,9 @@ final class MacPolishUITests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
-    private func launch() -> XCUIApplication {
+    private func launch(extraArguments: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--ios-polish-fixture"]
+        app.launchArguments = ["--ios-polish-fixture"] + extraArguments
         app.launch()
         if !self.row(app, self.cast).exists && app.buttons["rail-expand-sidebar"].waitForExistence(timeout: 2) {
             app.buttons["rail-expand-sidebar"].click()
@@ -104,6 +104,26 @@ final class MacPolishUITests: XCTestCase {
         cacklesPin.press(forDuration: 1)
         XCTAssertFalse(app.buttons["Choose from Photos…"].waitForExistence(timeout: 1.5),
                        "A hold without movement must not pop the icon dialog on the Mac")
+    }
+
+    func testRailMouseDragReordersButWheelOnlyScrolls() {
+        let app = self.launch(extraArguments: ["--long-rail-fixture"])
+        defer { app.terminate() }
+        app.buttons["sidebar-collapse-to-rail"].click()
+        let rail = self.element(app, "rail-expand-sidebar")
+        XCTAssertTrue(rail.waitForExistence(timeout: 5))
+        let castPin = app.buttons["Cast"].firstMatch
+        let cacklesPin = app.buttons["Cackles"].firstMatch
+        XCTAssertLessThan(castPin.frame.midY, cacklesPin.frame.midY)
+        castPin.press(forDuration: 0.05, thenDragTo: cacklesPin)
+        let moved = NSPredicate { _, _ in castPin.frame.midY > cacklesPin.frame.midY }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: moved, object: app)], timeout: 5), .completed)
+
+        let initialY = castPin.frame.midY
+        castPin.scroll(byDeltaX: 0, deltaY: -90)
+        let scrolled = NSPredicate { _, _ in castPin.frame.midY < initialY - 3 }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: scrolled, object: app)], timeout: 5), .completed)
+        XCTAssertGreaterThan(castPin.frame.midY, cacklesPin.frame.midY)
     }
 
     /// P1-3: sidebar rows offer the same icon choices as rail pins.
