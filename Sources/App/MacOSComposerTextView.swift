@@ -5,7 +5,22 @@ import AppKit
 /// the click that activated the window. Never compete with another text editor.
 final class MacOSComposerTextView: NSTextView {
     var applicationIsActive: () -> Bool = { NSApp.isActive }
+    /// Reports when the editor actually gains or loses first responder, including a plain
+    /// click into the field. `textDidBeginEditing` only fires on the first keystroke.
+    var onFocusChange: ((Bool) -> Void)?
     private var focusRequest = 0
+
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became { self.onFocusChange?(true) }
+        return became
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { self.onFocusChange?(false) }
+        return resigned
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()

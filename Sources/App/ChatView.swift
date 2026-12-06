@@ -86,8 +86,11 @@ struct TranscriptTailFollower: View {
                     change.isStreamOnly = previous.sessionKey == change.sessionKey
                         && previous.revision == change.revision
                 }
-                self.previous = change
                 await self.onChange(change)
+                // Only a follow that ran to completion counts as handled. If the next token
+                // cancelled this one mid-yield, a new row it was following must still be
+                // treated as new rather than folded into a stream-only change.
+                if !Task.isCancelled { self.previous = change }
             }
     }
 }
@@ -151,6 +154,7 @@ struct ChatView: View {
     @State private var navigation = TranscriptNavigation()
     @State private var topVisibleItemID: String?
     @State private var showingFind = false
+    @FocusState private var findFieldFocused: Bool
     @State private var findQuery = ""
     @State private var findMatches: [String] = []
     @State private var findIndex = -1
@@ -682,7 +686,7 @@ struct ChatView: View {
                 self.followAnchorID = nil
                 self.scrollToBottom()
             }
-            // Automatic following is coalesced by the tailUpdate task above, after
+            // Automatic following is coalesced by `TranscriptTailFollower`/`followTail`, after
             // layout and a fresh intent check, including same-height replacements.
         }
         .onChange(of: self.store.pendingAttachments.count) {
@@ -858,7 +862,16 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showingQuestions) { QuestionInboxView(store: store) }
         .sheet(isPresented: $showingSecretRequests) { SecretRequestsView(store: store) }
-        .onChange(of: showingFind) { _, _ in refreshFindMatches() }
+        .onChange(of: showingFind) { _, showing in
+            refreshFindMatches()
+            #if os(macOS)
+            if showing {
+                Task { @MainActor in await Task.yield(); self.findFieldFocused = true }
+            } else {
+                self.findFieldFocused = false
+            }
+            #endif
+        }
         .onChange(of: store.transcriptRevision) { _, _ in refreshFindMatches() }
         .onChange(of: showAgentWork) { _, _ in refreshFindMatches() }
         .onChange(of: store.selectedSessionKey) { _, _ in
@@ -928,6 +941,7 @@ struct ChatView: View {
         .background {
             Button("Find in chat") { self.showingFind.toggle() }
                 .keyboardShortcut("f", modifiers: .command)
+                .focusable(false)
                 .opacity(0)
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
@@ -1063,6 +1077,11 @@ struct ChatView: View {
                 HStack {
                     TextField("Find in loaded conversation", text: $findQuery)
                         .textFieldStyle(.roundedBorder).onSubmit { find(1) }
+                        // Typing straight after ⌘F must search, never land in the draft.
+                        .focused(self.$findFieldFocused)
+                        #if os(macOS)
+                        .onExitCommand { self.showingFind = false }
+                        #endif
                         .onChange(of: findQuery) { _, _ in findIndex = -1; refreshFindMatches() }
                     Text(findQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 ? "2+ characters" : findMatches.isEmpty ? "No matches" : findIndex < 0 ? "\(findMatches.count) matches" : "\(min(findIndex + 1, findMatches.count))/\(findMatches.count)\(findMatches.count == 200 ? "+" : "")")
                         .font(.caption).monospacedDigit()
@@ -1343,7 +1362,7 @@ private struct PendingAttentionControl: View, Equatable {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .accessibilityIdentifier("chat-pending-attention-menu")
-                .accessibilityValue("\(pending.questions) questions, \(pending.approvals) approvals" + (pending.secure ? ", secure entry requested" : ""))
+                .accessibilityValue("\(pending.questions) question\(pending.questions == 1 ? "" : "s"), \(pending.approvals) approval\(pending.approvals == 1 ? "" : "s")" + (pending.secure ? ", secure entry requested" : ""))
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -1456,6 +1475,9 @@ struct Composer: View, Equatable {
     #if os(macOS)
     @State private var pasteMonitor: Any?
     @State private var measuredTextHeight: CGFloat = 18
+    /// Whether the AppKit editor is first responder. The shared `FocusState` binding can't
+    /// observe an `NSViewRepresentable`, so the Mac focus ring reads this instead.
+    @State private var editorFocused = false
     #endif
 
     init(
@@ -1991,7 +2013,7 @@ struct Composer: View, Equatable {
             GlassCapsule()
                 .overlay {
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(CastBrand.accent.opacity(self.dropTargeted ? 1 : self.focused ? 0.65 : 0.15),
+                        .strokeBorder(CastBrand.accent.opacity(self.dropTargeted ? 1 : self.editorFocused ? 0.65 : 0.15),
                                       lineWidth: self.dropTargeted ? 2 : 1)
                         .allowsHitTesting(false)
                 })
@@ -2001,12 +2023,21 @@ struct Composer: View, Equatable {
             if self.allowsSending {
                 Button("Dictate into Draft") { self.toggleDictation() }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
-                    .disabled(self.dictation.phase == .preparing || self.dictation.phase == .transcribing)
+                    .disabled(!self.dictationAvailable)
+                    .focusable(false)
                     .opacity(0)
                     .frame(width: 0, height: 0)
                     .accessibilityHidden(true)
             }
         }
+    }
+
+    /// Dictation and a voice message both need the microphone; neither may start over the other.
+    private var dictationAvailable: Bool {
+        guard self.dictation.phase != .preparing, self.dictation.phase != .transcribing,
+              !self.voiceRecorder.isCapturing else { return false }
+        if case .preview = self.voiceRecorder.state { return false }
+        return true
     }
 
     private func toggleDictation() {
@@ -2031,10 +2062,10 @@ struct Composer: View, Equatable {
             if self.allowsSending {
                 Section {
                     Button(
-                        self.dictation.phase == .recording ? "Finish Dictation" : "Dictate into Draft",
+                        self.dictation.phase == .recording ? "Finish Dictation (⇧⌘D)" : "Dictate into Draft (⇧⌘D)",
                         systemImage: "waveform.badge.mic")
                     { self.toggleDictation() }
-                    .disabled(self.dictation.phase == .preparing || self.dictation.phase == .transcribing)
+                    .disabled(!self.dictationAvailable)
                     Button("Dictation Setup…", systemImage: "gearshape") { self.showingDictationSetup = true }
                     Toggle(isOn: Binding(
                         get: { self.model.deliverExternally },
@@ -2077,7 +2108,10 @@ struct Composer: View, Equatable {
                 text: self.$draft,
                 onEditingChange: { self.focused = $0 },
                 onCommit: { self.sendDraft() },
-                onMeasuredHeightChange: { self.measuredTextHeight = $0 })
+                onMeasuredHeightChange: { self.measuredTextHeight = $0 },
+                onFocusChange: { focused in
+                    if self.editorFocused != focused { self.editorFocused = focused }
+                })
             .onAppear { self.installDiagnosticDraftIfRequested() }
             .onPasteCommand(of: [.image, .fileURL]) { _ in
                 _ = self.importFromGeneralPasteboard()
@@ -2372,6 +2406,7 @@ struct ComposerNSTextView: NSViewRepresentable {
     var onEditingChange: (Bool) -> Void
     var onCommit: () -> Void
     var onMeasuredHeightChange: (CGFloat) -> Void
+    var onFocusChange: (Bool) -> Void = { _ in }
     var isEditable = true
     var accessibilityLabel = "Message"
 
@@ -2390,6 +2425,7 @@ struct ComposerNSTextView: NSViewRepresentable {
 
         let textView = MacOSComposerTextView()
         textView.delegate = context.coordinator
+        textView.onFocusChange = { focused in context.coordinator.parent.onFocusChange(focused) }
         textView.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         textView.textColor = NSColor.textColor
         textView.insertionPointColor = CastBrand.nsAccent

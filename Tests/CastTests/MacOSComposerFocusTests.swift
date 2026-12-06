@@ -105,5 +105,19 @@ final class MacOSComposerFocusTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === search)
         XCTAssertFalse(window.firstResponder === composer)
     }
+
+    /// The Mac focus ring follows first responder, so a plain click into the field (no
+    /// keystroke yet) must light it and moving focus elsewhere must clear it.
+    func testReportsFocusOnBecomingAndResigningFirstResponder() {
+        let (window, composer) = fixture()
+        defer { window.close() }
+        var reported: [Bool] = []
+        composer.onFocusChange = { reported.append($0) }
+        window.makeFirstResponder(window.contentView)
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        XCTAssertEqual(reported, [true])
+        XCTAssertTrue(window.makeFirstResponder(window.contentView))
+        XCTAssertEqual(reported, [true, false])
+    }
 }
 #endif
