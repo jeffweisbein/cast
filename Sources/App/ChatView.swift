@@ -816,13 +816,29 @@ struct ChatView: View {
                 .accessibilityIdentifier("chat-actions-menu")
             }
             #else
-            ToolbarItem {
-                if store.sideChat != nil {
-                    Button("Side chat", systemImage: "bubble.left.and.bubble.right") { showingSideChat.toggle() }
+            // One menu for the chat's secondary actions, as on iOS. Questions, approvals and
+            // secure entry that are actually waiting surface in the "Needs you" row instead
+            // of as permanent toolbar buttons.
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    if store.sideChat != nil {
+                        Button("Side chat", systemImage: "bubble.left.and.bubble.right") { showingSideChat.toggle() }
+                    }
+                    Button("Questions", systemImage: "questionmark.bubble") { showingQuestions = true }
+                    Button("Approvals", systemImage: "checkmark.shield") { showingApprovals = true }
+                    Button("Secure entry", systemImage: "key") { showingSecretRequests = true }
+                    Divider()
+                    self.jumpMenuItems
+                    Button("Find in chat", systemImage: "magnifyingglass") { showingFind.toggle() }
+                    Button("Library", systemImage: "photo.on.rectangle.angled") { showingLibrary = true }
+                    Divider()
+                    Toggle("Show agent's work", isOn: self.$showAgentWork)
+                } label: {
+                    Label("Chat actions", systemImage: "ellipsis.circle")
                 }
+                .help("Chat actions")
+                .accessibilityIdentifier("chat-actions-menu")
             }
-            ToolbarItem { Button("Questions", systemImage: "questionmark.bubble") { showingQuestions = true } }
-            ToolbarItem { Button("Secure entry", systemImage: "key") { showingSecretRequests = true } }
             #endif
         }
         .sheet(isPresented: $showingApprovals) {
@@ -854,29 +870,14 @@ struct ChatView: View {
             #if os(iOS)
             ConnectionStatusView(store: store, showsWhenHealthy: false, compact: self.usesShortLayout)
             #else
-            ConnectionStatusView(store: store)
+            // The window toolbar's connection badge already reports a healthy link; the bar
+            // appears only when there is something to act on, as on iOS.
+            ConnectionStatusView(store: store, showsWhenHealthy: false)
             #endif
-            if !self.usesShortLayout || self.showingFind { navigationControls }
-            #if os(iOS)
+            if self.showsNavigationControls { navigationControls }
             PendingAttentionControl(store: store, showingQuestions: $showingQuestions,
                                  showingApprovals: $showingApprovals, showingSecretRequests: $showingSecretRequests)
                 .equatable()
-            #else
-            if !self.usesShortLayout {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let pending = store.questionInbox.sorted.filter { $0.request.isPending(at: context.date) }
-                if !pending.isEmpty {
-                    Button("\(pending.count) question\(pending.count == 1 ? "" : "s") waiting", systemImage: "questionmark.bubble.fill") { showingQuestions = true }
-                        .padding(8).frame(maxWidth: .infinity).background(.regularMaterial)
-                }
-            }
-            if store.secretRequests.contains(where: { $0.isPendingSecret && $0.belongs(to: store.selectedSessionKey) }) {
-                Button("A secure credential is requested — enter privately", systemImage: "lock.fill") { showingSecretRequests = true }
-                    .padding(8).frame(maxWidth: .infinity).background(.regularMaterial)
-            }
-
-            }
-            #endif
             if focusedSearchItemID != nil {
                 HStack {
                     Text("Viewing another part of the conversation").font(.caption)
@@ -922,25 +923,16 @@ struct ChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         #if os(macOS)
+        // ⌘F must work while the find row is hidden, so it lives on an always-present,
+        // invisible button rather than on the row's own Find button.
+        .background {
+            Button("Find in chat") { self.showingFind.toggle() }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
         .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Menu {
-                    Toggle("Show agent's work", isOn: self.$showAgentWork)
-                } label: {
-                    Label(
-                        self.showAgentWork ? "Showing agent's work" : "Showing just the answer",
-                        systemImage: self.showAgentWork ? "eye" : "eye.slash")
-                }
-                .help(self.showAgentWork ? "Hide agent work" : "Show agent work")
-            }
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    self.showingLibrary = true
-                } label: {
-                    Label("Library", systemImage: "photo.on.rectangle.angled")
-                }
-                .help("Media and links from this chat")
-            }
             ToolbarItem(placement: .automatic) {
                 Button {
                     self.store.presentResultReview(!self.store.isResultReviewPresented)
@@ -1014,6 +1006,30 @@ struct ChatView: View {
         findIndex = findIndex < 0 ? (offset < 0 ? matches.count - 1 : 0) : (findIndex + offset + matches.count) % matches.count
         jump(to: matches[findIndex])
     }
+    /// iOS keeps the navigation row for regular layouts; the Mac reaches Jump to and Find
+    /// from the chat actions menu (and ⌘F), so the row appears only while it is in use.
+    private var showsNavigationControls: Bool {
+        #if os(macOS)
+        self.showingFind || self.navigation.returnPlace != nil || self.navigationNotice != nil
+        #else
+        !self.usesShortLayout || self.showingFind
+        #endif
+    }
+
+    @ViewBuilder private var jumpMenuItems: some View {
+        Menu("Jump to", systemImage: "arrow.up.arrow.down") {
+            Button("Latest reply", systemImage: "bubble.left") {
+                if let id = TranscriptNavigation.latestReply(items) { rememberReadingPlace(); jump(to: id) }
+            }.disabled(TranscriptNavigation.latestReply(items) == nil)
+            Button("Active work", systemImage: "waveform.path.ecg") {
+                rememberReadingPlace(); showAgentWork = true; jump(to: "streaming")
+            }.disabled(!store.isAgentTurnActive)
+            Button("Latest", systemImage: "arrow.down.to.line") {
+                rememberReadingPlace(); followState.resume(); scrollToBottom()
+            }
+        }
+    }
+
     @ViewBuilder private var navigationControls: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -1029,7 +1045,9 @@ struct ChatView: View {
                     }
                 } label: { Label("Jump to", systemImage: "arrow.up.arrow.down") }
                 Button("Find", systemImage: "magnifyingglass") { showingFind.toggle() }
+                    #if os(iOS)
                     .keyboardShortcut("f", modifiers: .command)
+                    #endif
                 Spacer()
                 if navigation.returnPlace != nil {
                     Button("Back to reading", systemImage: "arrow.uturn.backward") {
@@ -1258,8 +1276,9 @@ struct StreamingView: View {
     }
 }
 
-#if os(iOS)
-/// Keep pending work discoverable without a keyboard-anchored native menu.
+/// One "Needs you" row for questions, approvals and secure entry waiting in this chat.
+/// iOS opens a sheet so the choice is never a keyboard-anchored native menu; the Mac uses
+/// an ordinary menu. Replaces the Mac's separate banners and their one-second timeline.
 private struct PendingAttentionControl: View, Equatable {
     let store: ChatStore
     let storeIdentity: ObjectIdentifier
@@ -1297,6 +1316,43 @@ private struct PendingAttentionControl: View, Equatable {
     }
 
     var body: some View {
+        #if os(macOS)
+        let pending = summary(at: attentionDate)
+        Group {
+            if pending.total > 0 {
+                Menu {
+                    if pending.questions > 0 {
+                        Button("\(pending.questions) question\(pending.questions == 1 ? "" : "s") waiting", systemImage: "questionmark.bubble.fill") {
+                            showingQuestions = true
+                        }.accessibilityIdentifier("chat-pending-questions")
+                    }
+                    if pending.approvals > 0 {
+                        Button("\(pending.approvals) approval\(pending.approvals == 1 ? "" : "s")", systemImage: "checkmark.shield") {
+                            showingApprovals = true
+                        }.accessibilityIdentifier("chat-pending-approvals")
+                    }
+                    if pending.secure {
+                        Button("Secure entry requested", systemImage: "lock.fill") {
+                            showingSecretRequests = true
+                        }.accessibilityIdentifier("chat-pending-secure-entry")
+                    }
+                } label: {
+                    Label("Needs you (\(pending.total))", systemImage: "exclamationmark.bubble")
+                        .foregroundStyle(CastBrand.accent)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityIdentifier("chat-pending-attention-menu")
+                .accessibilityValue("\(pending.questions) questions, \(pending.approvals) approvals" + (pending.secure ? ", secure entry requested" : ""))
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.regularMaterial)
+            }
+        }
+        .task { await self.trackExpiry() }
+        #else
         let pending = summary(at: attentionDate)
         Group {
             if pending.total > 0 {
@@ -1349,16 +1405,19 @@ private struct PendingAttentionControl: View, Equatable {
             }
             .presentationDetents([.medium, .large])
         }
-        .task {
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                let now = Date.now
-                if summary(at: now) != summary(at: attentionDate) { attentionDate = now }
-            }
+        .task { await self.trackExpiry() }
+        #endif
+    }
+
+    /// Re-renders only when an expiry actually changes what is waiting.
+    private func trackExpiry() async {
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            let now = Date.now
+            if summary(at: now) != summary(at: attentionDate) { attentionDate = now }
         }
     }
 }
-#endif
 
 struct Composer: View, Equatable {
     let store: ChatStore
@@ -1491,12 +1550,6 @@ struct Composer: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             self.inputCard
-            #if os(macOS)
-            if self.showsInlineModelControl {
-                ComposerModelIndicator(store: self.store)
-                    .padding(.horizontal, 16)
-            }
-            #endif
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
@@ -1858,28 +1911,23 @@ struct Composer: View, Equatable {
     #endif
 
     #if os(macOS)
+    /// The same calm two-row card as iOS: the draft gets the full width, and everything
+    /// that can be added to it lives behind one "+" menu in the row beneath.
     private var inputCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let progress = self.store.currentUploadProgress {
-                HStack {
-                    ProgressView("Uploading originals…", value: Double(progress.completedBytes), total: Double(max(1, progress.totalBytes)))
-                    Button("Cancel") { self.store.cancelCurrentUploads() }
-                }.font(.caption).padding(.horizontal, 8)
-            }
-            if !self.model.pendingAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(self.model.pendingAttachments) { attachment in
-                            AttachmentChip(attachment: attachment) {
-                                self.store.removeAttachment(id: attachment.id)
-                                if attachment.fileName == "Cast-window-context.txt" { self.desktopAccess.stop() }
-                            }
-                        }
-                    }
-                    .padding(.top, 8)
-                    .padding(.horizontal, 12)
-                }
-            }
+        let capturing = self.voiceRecorder.isCapturing
+        return VStack(alignment: .leading, spacing: 0) {
+            ComposerAttachmentTray(
+                attachments: self.model.pendingAttachments,
+                imports: self.imports.items(for: self.store.attachmentDraftTarget),
+                upload: self.store.currentUploadProgress,
+                deliversExternally: self.model.deliverExternally,
+                onRemove: { attachment in
+                    self.store.removeAttachment(id: attachment.id)
+                    if attachment.fileName == "Cast-window-context.txt" { self.desktopAccess.stop() }
+                },
+                onCancelImport: { self.imports.cancel($0) },
+                onCancelUpload: { self.store.cancelCurrentUploads() },
+                onDisableExternalDelivery: { self.store.deliverExternally = false })
             if self.dictation.phase != .idle {
                 self.dictationStatusRow
             }
@@ -1893,80 +1941,126 @@ struct Composer: View, Equatable {
             }
             if self.voiceRecorder.stoppedAtLimit, case .preview = self.voiceRecorder.state {
                 VoiceLimitNotice()
+                    .padding(.top, 8)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                if case let .preview(recording) = self.voiceRecorder.state {
-                    VoicePreviewRow(
-                        recording: recording,
-                        onDelete: { self.voiceRecorder.cancel() },
-                        onSend: { self.sendVoiceMessage() })
-                } else {
-                    if self.voiceRecorder.isCapturing {
+            if case let .preview(recording) = self.voiceRecorder.state {
+                VoicePreviewRow(
+                    recording: recording,
+                    onDelete: { self.voiceRecorder.cancel() },
+                    onSend: { self.sendVoiceMessage() })
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+            } else {
+                Group {
+                    if capturing {
                         VoiceRecordingIndicator(controller: self.voiceRecorder)
                     } else {
-                        self.attachmentAndTextControls
-                    }
-                    if self.allowsSending {
-                        // Kept structurally stable across the idle → recording swap above so
-                        // the in-flight hold gesture survives the transition.
-                        VoiceRecordButton(controller: self.voiceRecorder)
-                            .disabled(self.dictation.phase != .idle)
-                            .padding(.vertical, 4)
-                    }
-                    if !self.voiceRecorder.isCapturing {
-                        self.deliveryAndSendControls
+                        self.messageEditor
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                HStack(spacing: 6) {
+                    self.macAddMenu
+                        .opacity(capturing ? 0 : 1)
+                        .allowsHitTesting(!capturing)
+                        .accessibilityHidden(capturing)
+                    if self.showsInlineModelControl {
+                        ComposerModelIndicator(store: self.store, style: .toolbar)
+                            .opacity(capturing ? 0 : 1)
+                            .allowsHitTesting(!capturing)
+                            .accessibilityHidden(capturing)
+                    }
+                    Spacer(minLength: 0)
+                    if self.allowsSending {
+                        // One structural slot in both states, so the in-flight hold gesture
+                        // survives the idle → recording swap of the row above.
+                        VoiceRecordButton(controller: self.voiceRecorder)
+                            .disabled(self.dictation.phase != .idle)
+                    }
+                    self.sendButton
+                        .opacity(capturing ? 0 : 1)
+                        .allowsHitTesting(!capturing)
+                        .accessibilityHidden(capturing)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 12)
         }
         .background(
             GlassCapsule()
                 .overlay {
-                    if self.dropTargeted {
-                        Capsule().strokeBorder(.tint, lineWidth: 2)
-                    }
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(CastBrand.accent.opacity(self.dropTargeted ? 1 : self.focused ? 0.65 : 0.15),
+                                      lineWidth: self.dropTargeted ? 2 : 1)
+                        .allowsHitTesting(false)
                 })
+        // Shortcuts on items inside a closed in-window menu never fire, so dictation keeps
+        // its own always-present target.
+        .background {
+            if self.allowsSending {
+                Button("Dictate into Draft") { self.toggleDictation() }
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                    .disabled(self.dictation.phase == .preparing || self.dictation.phase == .transcribing)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
-    @ViewBuilder
-    private var attachmentAndTextControls: some View {
-        if self.allowsSending {
-            Button {
-                if self.dictation.phase == .recording { self.dictation.finish() }
-                else if let context = self.model.selectedSessionKey { self.dictation.start(context: context) }
-            } label: { Image(systemName: "waveform.badge.mic").frame(width: 28, height: 28) }
-            .buttonStyle(.plain)
-            .padding(.vertical, 4)
-            .disabled(self.dictation.phase == .preparing || self.dictation.phase == .transcribing)
-            .help("Dictate into this draft")
-            .accessibilityLabel("Dictate into draft")
-            .keyboardShortcut("d", modifiers: [.command, .shift])
-            Menu {
-                Button("Dictation Setup…") { self.showingDictationSetup = true }
-                Button("Attach a Window…") { self.showingDesktopPicker = true }
-                Divider()
-                self.modelControlsMenuSection
-            } label: { Image(systemName: "macwindow.badge.plus").frame(width: 28, height: 28) }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            // The composer is bottom-aligned. Size the native menu itself, not
-            // just its label, to match the adjacent 28-point tool buttons.
-            .frame(height: 28)
-            .padding(.vertical, 4)
-            .help("Dictation, desktop windows and model settings")
-            .disabled(self.dictation.phase != .idle)
-        }
-        Button { self.importTarget = self.store.attachmentDraftTarget; self.importing = true } label: {
-            Image(systemName: "paperclip")
+    private func toggleDictation() {
+        if self.dictation.phase == .recording { self.dictation.finish() }
+        else if let context = self.model.selectedSessionKey { self.dictation.start(context: context) }
+    }
+
+    /// Everything that can be added to a Mac message, in one place. Only sources this build
+    /// can really attach are listed.
+    private var macAddMenu: some View {
+        Menu {
+            Section {
+                Button("Files…", systemImage: "folder") {
+                    self.importTarget = self.store.attachmentDraftTarget; self.importing = true
+                }
+                Button("Paste Image", systemImage: "doc.on.clipboard") {
+                    _ = self.importFromGeneralPasteboard()
+                }
+                Button("Attach a Window…", systemImage: "macwindow") { self.showingDesktopPicker = true }
+                    .disabled(!self.allowsSending || self.dictation.phase != .idle)
+            }
+            if self.allowsSending {
+                Section {
+                    Button(
+                        self.dictation.phase == .recording ? "Finish Dictation" : "Dictate into Draft",
+                        systemImage: "waveform.badge.mic")
+                    { self.toggleDictation() }
+                    .disabled(self.dictation.phase == .preparing || self.dictation.phase == .transcribing)
+                    Button("Dictation Setup…", systemImage: "gearshape") { self.showingDictationSetup = true }
+                    Toggle(isOn: Binding(
+                        get: { self.model.deliverExternally },
+                        set: { self.store.deliverExternally = $0 }))
+                    {
+                        Label("Deliver Replies Externally", systemImage: "paperplane")
+                    }
+                }
+            }
+            self.modelControlsMenuSection
+        } label: {
+            Image(systemName: "plus")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.secondary)
                 .frame(width: 28, height: 28)
-                .contentShape(Circle())
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .padding(.vertical, 4)
-        .accessibilityLabel("Attach image or file")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Add files, a window or dictation")
+        .accessibilityLabel("Add files, a window, or options")
+        .accessibilityIdentifier("composer-add-menu")
+    }
+
+    private var messageEditor: some View {
         // NSTextView representable so we control the insets ourselves; a SwiftUI
         // placeholder overlaid at the same origin lines up 1:1 with the caret.
         // Explicit height off the draft (line count) drives the scroll container
@@ -1991,25 +2085,6 @@ struct Composer: View, Equatable {
         }
         .frame(height: self.macOSComposerHeight)
         .animation(.easeOut(duration: 0.12), value: self.macOSComposerHeight)
-    }
-
-    @ViewBuilder
-    private var deliveryAndSendControls: some View {
-        Button {
-            self.store.deliverExternally.toggle()
-        } label: {
-            Image(systemName: self.model.deliverExternally ? "paperplane.fill" : "paperplane")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(self.model.deliverExternally ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, 4)
-        .disabled(!self.allowsSending)
-        .help(self.model.deliverExternally ? "External channel delivery enabled" : "Replies stay in Cast")
-        .accessibilityLabel(self.model.deliverExternally ? "External delivery enabled" : "External delivery disabled")
-        self.sendButton
     }
     #endif
 
