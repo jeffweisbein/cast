@@ -26,10 +26,19 @@ final class IOSPolishUITests: XCTestCase {
 
     // MARK: - Helpers
 
+    private static let modelControlsDefault = "-composer.showsModelControls"
+
+    /// The fixture is a fresh install, which now starts with the quiet composer. Existing
+    /// flows below exercise the power-user path, so they opt in through the UserDefaults
+    /// argument domain unless a test chooses its own value.
     private func launch(_ extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--ios-polish-fixture"] + extra
+        let optIn = extra.contains(Self.modelControlsDefault) ? [] : [Self.modelControlsDefault, "YES"]
+        app.launchArguments = ["--ios-polish-fixture"] + optIn + extra
         app.launch()
+        if !self.row(app, self.cast).exists && app.buttons["rail-expand-sidebar"].waitForExistence(timeout: 2) {
+            app.buttons["rail-expand-sidebar"].tap()
+        }
         XCTAssertTrue(self.row(app, self.cast).waitForExistence(timeout: 15), app.debugDescription)
         return app
     }
@@ -182,6 +191,122 @@ final class IOSPolishUITests: XCTestCase {
             self.attach(app, arguments.isEmpty ? "bear-standard-dismissed" : "bear-large-text-dismissed")
             app.terminate()
         }
+    }
+
+    func testQuickSwipeOverPinScrollsWithoutReordering() {
+        let app = launch(["--long-rail-fixture"])
+        defer { app.terminate() }
+        app.buttons["sidebar-collapse-to-rail"].tap()
+        let rail = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Workspace rail")).firstMatch
+        let cast = rail.buttons["Cast"]
+        let cackles = rail.buttons["Cackles"]
+        let runpr = rail.buttons["RunPR"]
+        XCTAssertGreaterThan(rail.buttons.count, 24, "Fixture must overflow the viewport")
+        let originalY = cast.frame.midY
+        runpr.press(forDuration: 0.05, thenDragTo: cast)
+        XCTAssertLessThan(cast.frame.midY, originalY - 25, rail.debugDescription)
+        XCTAssertLessThan(cast.frame.midY, cackles.frame.midY)
+        XCTAssertLessThan(cackles.frame.midY, runpr.frame.midY)
+    }
+
+    func testDragPinnedChatAndOpenPhotos() {
+        let app = launch()
+        defer { app.terminate() }
+        app.buttons["sidebar-collapse-to-rail"].tap()
+        let rail = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Workspace rail")).firstMatch
+        let cast = rail.buttons["Cast"]
+        let runpr = rail.buttons["RunPR"]
+        XCTAssertLessThan(cast.frame.midY, runpr.frame.midY)
+        cast.press(forDuration: 0.8, thenDragTo: runpr)
+        let reordered = NSPredicate { _, _ in cast.frame.midY > runpr.frame.midY }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: reordered, object: app)], timeout: 5), .completed)
+        cast.press(forDuration: 1)
+        app.buttons["Choose from Photos…"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 8))
+    }
+
+    func testPinnedChatOffersImagePickerAndRestoresAutomaticIcon() {
+        let app = self.launch(["--custom-rail-icon-fixture"])
+        defer { app.terminate() }
+        let collapse = app.buttons["sidebar-collapse-to-rail"]
+        XCTAssertTrue(collapse.waitForExistence(timeout: 5))
+        collapse.tap()
+        let rail = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Workspace rail")).firstMatch
+        let pin = rail.buttons["Cast"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 5), app.debugDescription)
+        pin.press(forDuration: 1)
+        let reset = app.buttons["Use automatic icon"].firstMatch
+        XCTAssertTrue(reset.waitForExistence(timeout: 5), app.debugDescription)
+        reset.tap()
+        pin.press(forDuration: 1)
+        let change = app.buttons["Choose from Files…"].firstMatch
+        XCTAssertTrue(change.waitForExistence(timeout: 5))
+        XCTAssertFalse(reset.exists)
+        change.tap()
+        XCTAssertTrue(app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 8))
+    }
+
+    func testWideSidebarCollapsesToRailAndKeepsDraft() {
+        let app = self.launch()
+        defer { app.terminate() }
+        self.openChat(app, self.cast)
+        let field = self.composerField(app)
+        field.tap()
+        field.typeText("Keep my place")
+        app.buttons["composer-hide-keyboard"].tap()
+        XCTAssertTrue(self.gone(app.keyboards.firstMatch))
+        let collapse = app.buttons["sidebar-collapse-to-rail"]
+        if !collapse.isHittable && app.buttons["Show Sidebar"].firstMatch.isHittable {
+            app.buttons["Show Sidebar"].firstMatch.tap()
+        }
+        XCTAssertTrue(collapse.waitForExistence(timeout: 5), app.debugDescription)
+        collapse.tap()
+        let expand = app.buttons["rail-expand-sidebar"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 5))
+        XCTAssertEqual(self.draftText(field), "Keep my place")
+        XCTAssertTrue(app.buttons["rail-search"].isHittable)
+        self.attach(app, "orange-wide-writing-rail")
+        expand.tap()
+        XCTAssertTrue(self.row(app, self.cast).waitForExistence(timeout: 5))
+        XCTAssertEqual(self.draftText(field), "Keep my place")
+    }
+
+    func testAnswersOnlyReplyOptionsOpenScopedActivity() {
+        let app = self.launch(["--reply-activity-fixture", "-showAgentWork", "NO"])
+        defer { app.terminate() }
+        self.openChat(app, self.cast)
+        XCTAssertFalse(app.buttons["reply-activity-a1"].exists)
+        let options = app.buttons["reply-options-a1"]
+        XCTAssertTrue(options.waitForExistence(timeout: 8))
+        options.tap()
+        app.buttons["View activity"].tap()
+        XCTAssertTrue(app.navigationBars["Reply activity"].waitForExistence(timeout: 8))
+        let copy = app.buttons["Copy step names"]
+        for _ in 0..<3 where !copy.isHittable { app.swipeUp() }
+        XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
+        self.attach(app, "reply-activity-inspector")
+        app.buttons["Done"].tap()
+        XCTAssertTrue(self.composerField(app).waitForExistence(timeout: 5))
+    }
+
+    func testExpandedWritingAreaKeepsDraftAndKeyboard() throws {
+        let app = self.launch()
+        defer { app.terminate() }
+        self.openChat(app, self.cast)
+        let field = self.composerField(app)
+        field.tap()
+        field.typeText("Keep my draft")
+        let initialHeight = field.frame.height
+        let resize = app.buttons["composer-expand-draft"]
+        XCTAssertTrue(resize.waitForExistence(timeout: 5))
+        resize.tap()
+        XCTAssertGreaterThan(field.frame.height, initialHeight)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        XCTAssertEqual(self.draftText(field), "Keep my draft")
+        resize.tap()
+        app.buttons["composer-hide-keyboard"].tap()
+        XCTAssertTrue(self.gone(app.keyboards.firstMatch))
+        XCTAssertEqual(self.draftText(field), "Keep my draft")
     }
 
     func testConnectionExpansionDoesNotPresentSheetWhenTyping() throws {
@@ -525,16 +650,21 @@ final class IOSPolishUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Camera"].exists, "Camera capture is not supported and must not be offered")
         self.attach(app, "polish-plus-menu")
 
-        // Dismiss without choosing.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
-        XCTAssertTrue(self.gone(photos), "Tapping away must dismiss the menu")
+        // Dismiss without changing the draft. A fixed screen coordinate can select
+        // a real menu item on the Duo; use the nonmutating settings sheet instead.
+        app.buttons["Model & Reasoning…"].tap()
+        let settingsSheet = app.navigationBars["Model & reasoning"]
+        XCTAssertTrue(settingsSheet.waitForExistence(timeout: 5))
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(self.gone(settingsSheet))
+        XCTAssertTrue(self.gone(photos))
         XCTAssertEqual(self.draftText(field), "Keep this draft", "Opening the menu must not disturb the draft")
 
         // External delivery is off and invisible until chosen, then plainly labelled.
         let chip = app.buttons["composer-external-delivery-chip"]
         XCTAssertFalse(chip.exists, "External delivery must be off by default")
         add.tap()
-        XCTAssertTrue(app.buttons["Deliver Replies Externally"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Deliver Replies Externally"].waitForExistence(timeout: 5), app.debugDescription)
         app.buttons["Deliver Replies Externally"].tap()
         XCTAssertTrue(chip.waitForExistence(timeout: 5), "External delivery must be visible while on\n" + app.debugDescription)
         self.attach(app, "polish-external-delivery-on")
@@ -559,6 +689,37 @@ final class IOSPolishUITests: XCTestCase {
         self.waitForSelection(app, self.cast, "The sheet must not change the conversation")
         XCTAssertEqual(self.draftText(self.composerField(app)), "Keep this draft", "The sheet must not disturb the draft")
         self.attach(app, "polish-after-model-sheet")
+    }
+
+    /// A fresh install starts with the quiet composer: no inline model control, but model
+    /// settings and the opt-in stay one + menu away, and opening them keeps the draft.
+    func testQuietComposerKeepsModelSettingsOneMenuAway() throws {
+        let app = self.launch([Self.modelControlsDefault, "NO"])
+        defer { app.terminate() }
+        self.openChat(app, self.cast)
+
+        let field = self.composerField(app)
+        field.tap()
+        field.typeText("Quiet draft")
+        XCTAssertFalse(app.buttons["composer-model-settings"].exists,
+                       "The everyday composer must not show model controls until opted in")
+        XCTAssertTrue(app.buttons["composer-hide-keyboard"].isHittable, "Direct keyboard hide must remain")
+
+        let add = app.buttons["composer-add-menu"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
+        add.tap()
+        let settings = app.buttons["Model & Reasoning…"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(
+            app.switches["Show Model Controls in Composer"].exists || app.buttons["Show Model Controls in Composer"].exists,
+            "The opt-in must be offered beside the settings\n" + app.debugDescription)
+        self.attach(app, "polish-quiet-plus-menu")
+        settings.tap()
+        let title = app.navigationBars["Model & reasoning"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8), app.debugDescription)
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(self.gone(title), "Done must dismiss the model sheet")
+        XCTAssertEqual(self.draftText(self.composerField(app)), "Quiet draft", "The sheet must not disturb the draft")
     }
 
     // MARK: - Phone landscape with the keyboard up

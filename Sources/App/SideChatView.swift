@@ -143,10 +143,17 @@ struct SideChatInspector: ViewModifier {
         let known = store.sessions.contains { $0.key == key } || project != nil
         return known ? (project ?? "General") + " › Side chat" : "Side chat"
     }
-    /// The only trailing inspector in the window: Side chat or Result review, never both.
+    /// The only trailing inspector in the window: Side chat, Result review or one reply's
+    /// activity, never two at once.
     private var anyPresented: Binding<Bool> {
-        Binding(get: { isPresented || store.isResultReviewPresented },
-                set: { if !$0 { isPresented = false; store.isResultReviewPresented = false } })
+        Binding(get: { isPresented || store.isResultReviewPresented || store.activityInspectorReplyID != nil },
+                set: {
+                    if !$0 {
+                        isPresented = false
+                        store.isResultReviewPresented = false
+                        store.activityInspectorReplyID = nil
+                    }
+                })
     }
     func body(content: Content) -> some View {
         content.inspector(isPresented: anyPresented) {
@@ -158,6 +165,8 @@ struct SideChatInspector: ViewModifier {
                         store.closeSideChat()
                         isPresented = false
                     }
+                } else if let replyID = store.activityInspectorReplyID {
+                    ReplyActivityInspector(store: store, replyID: replyID)
                 } else {
                     ResultReviewInspector(store: store, isPresented: Binding(
                         get: { store.isResultReviewPresented }, set: { store.isResultReviewPresented = $0 }))

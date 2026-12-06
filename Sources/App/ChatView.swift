@@ -299,10 +299,12 @@ struct ChatView: View {
         // composer.
         ChatResultCard(store: self.store) { self.store.presentResultReview() }
             .id("result-card")
-        if self.showAgentWork {
-            ForEach(self.store.approvals) { approval in
-                ApprovalCardView(approval: approval, store: self.store)
-            }
+        // An approval is a decision to make, not an activity log. In answers-only
+        // mode show decisions for this chat; workspace-wide items stay in Needs You.
+        ForEach(self.store.approvals.filter { approval in
+            self.showAgentWork || approval.belongs(to: self.store.selectedSessionKey)
+        }) { approval in
+            ApprovalCardView(approval: approval, store: self.store)
         }
         ForEach(store.questionInbox.sorted.filter { $0.request.belongs(to: store.selectedSessionKey) }) { entry in
             QuestionCardView(store: store, requestID: entry.id)
@@ -988,6 +990,8 @@ struct ChatView: View {
             }
             .equatable()
         case let .group(group):
+            let activity = group.isUser ? nil
+                : self.store.replyActivityIndex.activity(inGroupMessageIDs: group.messages.lazy.map(\.id))
             MessageGroupView(
                 group: group,
                 agentName: self.store.agentDisplayName,
@@ -1004,6 +1008,13 @@ struct ChatView: View {
                 downloadAttachment: { [sessionKey = self.store.selectedSessionKey] attachment in
                     guard let sessionKey else { throw ArtifactTransferError.unavailable }
                     return try await self.store.fetchDeliverable(attachment.deliverable(sessionKey: sessionKey))
+                },
+                activity: activity,
+                showsInlineActivity: self.showAgentWork,
+                isActivitySelected: activity != nil && self.store.activityInspectorReplyID == activity?.id,
+                onShowActivity: { id in
+                    // Second tap on the open reply closes the inspector; another reply retargets it.
+                    self.store.activityInspectorReplyID = self.store.activityInspectorReplyID == id ? nil : id
                 })
                 .equatable()
         }
@@ -1269,6 +1280,12 @@ struct Composer: View, Equatable {
     @StateObject private var voiceRecorder = VoiceRecorderController()
     @StateObject private var dictation = LocalDictation()
     @AppStorage("dictationCorrections") private var dictationCorrections = DictationDraft.defaultCorrections
+    /// Resolved at launch by `ComposerPreferences.migrate`; the `true` fallback only applies
+    /// if that never ran, and then errs toward keeping the controls someone may rely on.
+    @AppStorage(ComposerPreferences.showsModelControlsKey) private var showsModelControls = true
+    /// Model settings opened from the menu while the inline control is hidden. Captured on
+    /// tap so a selection change behind the sheet cannot redirect a model request.
+    @State private var menuModelSettingsSession: String?
     @Environment(\.scenePhase) private var composerScenePhase
     #if os(macOS)
     @StateObject private var desktopAccess = DesktopAccess()
@@ -1300,6 +1317,7 @@ struct Composer: View, Equatable {
     }
     #if os(iOS)
     @Environment(\.verticalSizeClass) private var composerVerticalSizeClass
+    @Environment(\.horizontalSizeClass) private var composerHorizontalSizeClass
     @Environment(\.dynamicTypeSize) private var composerDynamicTypeSize
     @State private var sendPulse = 0
     @State private var showingPhotos = false
@@ -1310,7 +1328,33 @@ struct Composer: View, Equatable {
     @State private var photoTarget: ChatStore.AttachmentDraftTarget?
     /// Whether the keyboard should come back when the model sheet closes.
     @State private var refocusAfterModelSheet = false
+    @State private var expandedDraft = false
     #endif
+
+    private var hasPendingModelChange: Bool {
+        self.model.selectedSessionKey.map { self.store.pendingModelChanges[$0] != nil } ?? false
+    }
+
+    private var showsInlineModelControl: Bool {
+        ComposerPreferences.showsInlineControl(
+            optedIn: self.showsModelControls,
+            hasPendingChange: self.hasPendingModelChange)
+    }
+
+    /// The model sheet stays one menu away even with the inline control hidden, and the
+    /// opt-in is its own toggle so quiet writing never costs access.
+    @ViewBuilder
+    private var modelControlsMenuSection: some View {
+        Section {
+            Button("Model & Reasoning…", systemImage: "slider.horizontal.3") {
+                self.menuModelSettingsSession = self.model.selectedSessionKey
+            }
+            .disabled(self.model.selectedSessionKey == nil)
+            Toggle(isOn: self.$showsModelControls) {
+                Label("Show Model Controls in Composer", systemImage: "rectangle.bottomthird.inset.filled")
+            }
+        }
+    }
 
     private var sendDisabled: Bool {
         !self.allowsSending || self.dictation.phase != .idle || self.waitingForImports
@@ -1346,14 +1390,29 @@ struct Composer: View, Equatable {
         VStack(alignment: .leading, spacing: 4) {
             self.inputCard
             #if os(macOS)
-            ComposerModelIndicator(store: self.store)
-                .padding(.horizontal, 16)
+            if self.showsInlineModelControl {
+                ComposerModelIndicator(store: self.store)
+                    .padding(.horizontal, 16)
+            }
             #endif
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .padding(.top, 4)
         .onAppear { self.restoreDraft() }
+        .sheet(isPresented: Binding(
+            get: { self.menuModelSettingsSession != nil },
+            set: { if !$0 { self.menuModelSettingsSession = nil } }))
+        {
+            if let key = self.menuModelSettingsSession {
+                SessionModelSettingsView(store: self.store, sessionKey: key)
+            }
+        }
+        #if os(iOS)
+        .onChange(of: self.menuModelSettingsSession != nil) { _, presented in
+            self.modelSheetPresentationChanged(presented)
+        }
+        #endif
         .onChange(of: self.model.selectedSessionKey) { _, _ in
             // The outgoing session's draft is already persisted keystroke-by-keystroke;
             // only the incoming session's saved text needs to be restored here. A voice
@@ -1530,7 +1589,24 @@ struct Composer: View, Equatable {
                     if capturing {
                         VoiceRecordingIndicator(controller: self.voiceRecorder)
                     } else {
-                        self.messageField
+                        HStack(alignment: .top, spacing: 4) {
+                            self.messageField
+                            if self.focused && self.showsModelControls {
+                                Button {
+                                    self.expandedDraft.toggle()
+                                } label: {
+                                    Image(systemName: self.expandedDraft
+                                        ? "arrow.down.right.and.arrow.up.left"
+                                        : "arrow.up.left.and.arrow.down.right")
+                                        .font(.footnote)
+                                        .frame(width: 44, height: 44)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel(self.expandedDraft ? "Reduce writing area" : "Expand writing area")
+                                .accessibilityIdentifier("composer-expand-draft")
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1540,12 +1616,14 @@ struct Composer: View, Equatable {
                         .opacity(capturing ? 0 : 1)
                         .allowsHitTesting(!capturing)
                         .accessibilityHidden(capturing)
-                    ComposerModelIndicator(store: self.store, style: .toolbar) { presented in
-                        self.modelSheetPresentationChanged(presented)
+                    if self.showsInlineModelControl {
+                        ComposerModelIndicator(store: self.store, style: .toolbar) { presented in
+                            self.modelSheetPresentationChanged(presented)
+                        }
+                        .opacity(capturing ? 0 : 1)
+                        .allowsHitTesting(!capturing)
+                        .accessibilityHidden(capturing)
                     }
-                    .opacity(capturing ? 0 : 1)
-                    .allowsHitTesting(!capturing)
-                    .accessibilityHidden(capturing)
                     Spacer(minLength: 0)
                     Button { self.focused = false } label: {
                         Image(systemName: "keyboard.chevron.compact.down")
@@ -1581,9 +1659,10 @@ struct Composer: View, Equatable {
         .background(
             GlassCapsule()
                 .overlay {
-                    if self.dropTargeted {
-                        RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.tint, lineWidth: 2)
-                    }
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(CastBrand.accent.opacity(self.dropTargeted ? 1 : self.focused ? 0.65 : 0.15),
+                                      lineWidth: self.dropTargeted ? 2 : 1)
+                        .allowsHitTesting(false)
                 })
     }
 
@@ -1623,6 +1702,7 @@ struct Composer: View, Equatable {
                     }
                 }
             }
+            self.modelControlsMenuSection
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 17, weight: .medium))
@@ -1645,11 +1725,22 @@ struct Composer: View, Equatable {
         }
     }
 
+    private var draftLineRange: ClosedRange<Int> {
+        let usual = ComposerLayout.maximumLines(
+            verticalCompact: self.composerVerticalSizeClass == .compact,
+            regularWidth: self.composerHorizontalSizeClass == .regular,
+            accessibilitySize: self.composerDynamicTypeSize.isAccessibilitySize)
+        guard self.expandedDraft && self.focused && self.showsModelControls else { return 1...usual }
+        // On a short landscape screen keep the transcript reachable even when expanded.
+        let limit = self.composerVerticalSizeClass == .compact ? 3 : min(12, usual + 3)
+        return 3...limit
+    }
+
     private var messageField: some View {
         TextField("Message the fleet…", text: self.$draft, axis: .vertical)
             .accessibilityIdentifier("composer-message-field")
             .textFieldStyle(.plain)
-            .lineLimit(1 ... (self.composerVerticalSizeClass == .compact ? 2 : self.composerDynamicTypeSize.isAccessibilitySize ? 3 : 5))
+            .lineLimit(self.draftLineRange)
             // Keep the empty field at its intrinsic one-line height inside the
             // detached VStack. It still grows through the line-limit range, and
             // Dynamic Type remains free to increase each line's intrinsic height.
@@ -1752,6 +1843,8 @@ struct Composer: View, Equatable {
             Menu {
                 Button("Dictation Setup…") { self.showingDictationSetup = true }
                 Button("Attach a Window…") { self.showingDesktopPicker = true }
+                Divider()
+                self.modelControlsMenuSection
             } label: { Image(systemName: "macwindow.badge.plus").frame(width: 28, height: 28) }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -1759,7 +1852,7 @@ struct Composer: View, Equatable {
             // just its label, to match the adjacent 28-point tool buttons.
             .frame(height: 28)
             .padding(.vertical, 4)
-            .help("Local dictation and desktop agents")
+            .help("Dictation, desktop windows and model settings")
             .disabled(self.dictation.phase != .idle)
         }
         Button { self.importTarget = self.store.attachmentDraftTarget; self.importing = true } label: {
@@ -1831,7 +1924,7 @@ struct Composer: View, Equatable {
                     .fill(self.sendDisabled ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.tint))
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(self.sendDisabled ? AnyShapeStyle(.secondary) : AnyShapeStyle(.white))
+                    .foregroundStyle(self.sendDisabled ? AnyShapeStyle(.secondary) : AnyShapeStyle(CastBrand.onAccent))
             }
             .frame(width: Self.sendButtonSide, height: Self.sendButtonSide)
             #if os(iOS)
@@ -2122,7 +2215,7 @@ struct ComposerNSTextView: NSViewRepresentable {
         textView.delegate = context.coordinator
         textView.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         textView.textColor = NSColor.textColor
-        textView.insertionPointColor = NSColor.controlAccentColor
+        textView.insertionPointColor = CastBrand.nsAccent
         textView.drawsBackground = false
         textView.isEditable = self.isEditable
         textView.setAccessibilityLabel(self.accessibilityLabel)

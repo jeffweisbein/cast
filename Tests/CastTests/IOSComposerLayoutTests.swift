@@ -20,7 +20,16 @@ final class IOSComposerLayoutTests: XCTestCase {
         let composerField = String(suffix[..<end.lowerBound])
 
         // Keep one intrinsic line, with bounded multiline growth for each typing layout.
-        XCTAssertTrue(composerField.contains(".lineLimit(1 ... (self.composerVerticalSizeClass == .compact ? 2 : self.composerDynamicTypeSize.isAccessibilitySize ? 3 : 5))"))
+        XCTAssertTrue(composerField.contains(".lineLimit(self.draftLineRange)"))
+        let rangeStart = try XCTUnwrap(source.range(of: "private var draftLineRange: ClosedRange<Int> {"))
+        let rangeSuffix = source[rangeStart.lowerBound...]
+        let rangeEnd = try XCTUnwrap(rangeSuffix.range(of: "private var messageField"))
+        let lineRange = String(rangeSuffix[..<rangeEnd.lowerBound])
+        XCTAssertTrue(lineRange.contains("ComposerLayout.maximumLines("))
+        XCTAssertTrue(lineRange.contains("verticalCompact: self.composerVerticalSizeClass == .compact"))
+        XCTAssertTrue(lineRange.contains("regularWidth: self.composerHorizontalSizeClass == .regular"))
+        XCTAssertTrue(lineRange.contains("accessibilitySize: self.composerDynamicTypeSize.isAccessibilitySize"))
+        XCTAssertTrue(lineRange.contains("return 1...usual"), "Unexpanded drafts must start at one line")
         XCTAssertTrue(composerField.contains(".fixedSize(horizontal: false, vertical: true)"))
         XCTAssertFalse(composerField.contains(".frame(maxHeight:"))
     }

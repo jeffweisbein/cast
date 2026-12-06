@@ -149,7 +149,7 @@ struct QuotedBlockView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 0) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.35))
+                    .fill(CastBrand.accent.opacity(0.35))
                     .frame(width: 3)
                 self.label
                     .markdownTextStyle { ForegroundColor(.secondary) }

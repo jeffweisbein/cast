@@ -1,4 +1,7 @@
 import SwiftUI
+import ImageIO
+import PhotosUI
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #endif
@@ -58,6 +61,8 @@ struct ContentView: View {
             } message: {
                 Text(self.manager.pendingShareError ?? "The shared item could not be routed.")
             }
+            // One app-wide brand tint: controls, selection, links and the send button.
+            .tint(CastBrand.accent)
             .onOpenURL { self.handleURL($0) }
             #if os(macOS)
             .onAppear { self.updateDockBadge(self.manager.unreadSessionCount) }
@@ -131,6 +136,12 @@ struct WorkspaceContentView: View {
         Binding(get: { store.isSideChatPresented }, set: { store.isSideChatPresented = $0 })
     }
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
+    /// Persisted writing mode: the sidebar collapses to a slim rail so a keyboard writer
+    /// keeps navigation one click away without giving up the canvas. Only explicit toggles
+    /// (the rail/header buttons, ⌘\ or the system sidebar button) change it; an automatic
+    /// portrait collapse does not.
+    @AppStorage(WorkspaceRailState.storageKey) private var writingRail = false
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var showingNotificationCenter = false
     @State private var showingActivity = false
     @State private var showingNeedsYou = false
@@ -209,6 +220,37 @@ struct WorkspaceContentView: View {
     }
     #endif
 
+    /// Wide surfaces only: compact iPhone keeps its stack and tab bar untouched.
+    private var railEligible: Bool {
+        #if os(iOS)
+        self.horizontalSizeClass == .regular
+        #else
+        true
+        #endif
+    }
+
+    private var showsRail: Bool {
+        WorkspaceRailState.showsRail(eligible: self.railEligible, visibility: self.columnVisibility)
+    }
+
+    private func setWritingRail(_ enabled: Bool) {
+        self.writingRail = enabled
+        withAnimation(.easeInOut(duration: 0.2)) {
+            self.columnVisibility = enabled ? .detailOnly : .all
+        }
+    }
+
+    private var railShortcut: some View {
+        Button(self.writingRail ? "Show Sidebar" : "Collapse Sidebar to Rail") {
+            self.setWritingRail(!self.writingRail)
+        }
+        .keyboardShortcut("\\", modifiers: .command)
+        .disabled(!self.railEligible)
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+    }
+
     private var showsComposer: Bool {
         #if os(macOS) && DEBUG
         ProcessInfo.processInfo.environment["CAST_DISABLE_COMPOSER"] != "1"
@@ -260,20 +302,27 @@ struct WorkspaceContentView: View {
     #endif
 
     private var chatsSplitView: some View {
-        NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
+        NavigationSplitView(columnVisibility: $columnVisibility, preferredCompactColumn: $preferredCompactColumn) {
             Group {
                 #if os(iOS)
                 SessionListView(store: self.store,
                     showActivity: { self.showingActivity = true },
                     showNeedsYou: { self.tab = .needsYou }) {
-                        EmptyView()
+                        if self.horizontalSizeClass == .regular {
+                            WorkspaceSidebarHeader(
+                                store: self.store,
+                                collapseToRail: { self.setWritingRail(true) })
+                        }
                     } navigationFooter: {
                         // Healthy connections stay quiet; problems and unconfirmed sends surface here.
                         ConnectionStatusView(store: store, showsWhenHealthy: false)
                     }
                 #else
                 VStack(spacing: 0) {
-                    WorkspaceSwitcher(manager: self.manager, showingPairing: self.$showingPairing)
+                    WorkspaceSwitcher(
+                        manager: self.manager,
+                        showingPairing: self.$showingPairing,
+                        collapseToRail: { self.setWritingRail(true) })
                     Divider()
                     self.workspaceTools
                     Divider()
@@ -309,6 +358,57 @@ struct WorkspaceContentView: View {
                 .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 380)
                 #endif
         } detail: {
+            self.detailColumn
+                .safeAreaInset(edge: .leading, spacing: 0) {
+                    if self.showsRail {
+                        WorkspaceRail(
+                            store: self.store,
+                            expand: { self.setWritingRail(false) },
+                            search: { self.showingSearch = true },
+                            showNeedsYou: {
+                                #if os(iOS)
+                                self.tab = .needsYou
+                                #else
+                                self.showingNeedsYou = true
+                                #endif
+                            })
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    }
+                }
+        }
+        .background { self.railShortcut }
+        .onAppear {
+            if self.writingRail, self.railEligible { self.columnVisibility = .detailOnly }
+        }
+        .onChange(of: self.columnVisibility) { _, visibility in
+            // The system sidebar button (or ⌃⌘S) expanding the sidebar ends writing mode.
+            guard self.railEligible else { return }
+            if let next = WorkspaceRailState.persistedValue(current: self.writingRail, visibility: visibility) {
+                self.writingRail = next
+            }
+        }
+        #if os(iOS)
+        .onChange(of: self.horizontalSizeClass) { _, sizeClass in
+            // Entering regular width (rotation, Stage Manager, Duo unfold) restores the rail.
+            if sizeClass == .regular, self.writingRail { self.columnVisibility = .detailOnly }
+        }
+        #endif
+        .onChange(of: store.detailNavigationRequest) { _, _ in
+            preferredCompactColumn = .detail
+        }
+        #if os(iOS)
+        .onChange(of: preferredCompactColumn) { _, column in
+            if self.horizontalSizeClass == .compact, column == .sidebar { store.selectFromSidebar(nil) }
+        }
+        #endif
+        .modifier(SideChatInspector(store: self.store, isPresented: self.sideChatPresentation))
+        #if os(macOS)
+        .toolbar { self.macToolbar }
+        #endif
+    }
+
+    @ViewBuilder
+    private var detailColumn: some View {
             if self.store.selectedSessionKey != nil {
                 #if os(iOS)
                 ChatView(store: self.store, showsComposer: self.showsComposer, showingSideChat: self.sideChatPresentation)
@@ -327,24 +427,22 @@ struct WorkspaceContentView: View {
                 #if os(iOS)
                 ChatDetailPlaceholder(store: self.store)
                 #else
-                ContentUnavailableView(
-                    "Pick a conversation",
-                    systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Create a chat or keep an existing conversation from Manage Chats."))
+                ContentUnavailableView {
+                    Label {
+                        Text("Pick a conversation")
+                    } icon: {
+                        CastBrandMark(size: 56)
+                    }
+                } description: {
+                    Text("Create a chat or keep an existing conversation from Manage Chats.")
+                }
                 #endif
             }
-        }
-        .onChange(of: store.detailNavigationRequest) { _, _ in
-            preferredCompactColumn = .detail
-        }
-        #if os(iOS)
-        .onChange(of: preferredCompactColumn) { _, column in
-            if column == .sidebar { store.selectFromSidebar(nil) }
-        }
-        #endif
-        .modifier(SideChatInspector(store: self.store, isPresented: self.sideChatPresentation))
-        #if os(macOS)
-        .toolbar {
+    }
+
+    #if os(macOS)
+    @ToolbarContentBuilder
+    private var macToolbar: some ToolbarContent {
             ToolbarItem(placement: .automatic) {
                 Button {
                     self.showingNotificationCenter = true
@@ -367,10 +465,8 @@ struct WorkspaceContentView: View {
             ToolbarItem(placement: .automatic) {
                 PresenceMenu(store: self.store)
             }
-
-        }
-        #endif
     }
+    #endif
 
     #if os(iOS)
     /// Everything that used to live in the sidebar "Tools" disclosure, minus Needs You and
@@ -464,10 +560,7 @@ struct ChatDetailPlaceholder: View {
     var body: some View {
         let pinned = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }.prefix(6)
         VStack(spacing: 18) {
-            Image(systemName: "bubble.left.and.bubble.right")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
+            CastBrandMark(size: 56)
             Text("Choose a chat").font(.title3.weight(.semibold))
             if !pinned.isEmpty {
                 VStack(spacing: 0) {
@@ -526,10 +619,12 @@ private struct WorkspaceMenuItems: View {
 struct WorkspaceSwitcher: View {
     @ObservedObject var manager: WorkspaceManager
     @Binding var showingPairing: Bool
+    var collapseToRail: (() -> Void)? = nil
     @State private var showingUnreadInbox = false
 
     var body: some View {
         HStack(spacing: 10) {
+            CastBrandMark(size: 22)
             Menu {
                 ForEach(self.manager.profiles) { profile in
                     Button {
@@ -550,10 +645,12 @@ struct WorkspaceSwitcher: View {
                     Label("Export diagnostics…", systemImage: "square.and.arrow.up")
                 }
             } label: {
-                Label(self.manager.selectedStore.profile.name, systemImage: "square.stack.3d.up.fill")
+                Text(self.manager.selectedStore.profile.name)
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
             }
             .menuStyle(.borderlessButton)
+            .accessibilityLabel("Workspace, \(self.manager.selectedStore.profile.name)")
             Spacer()
             if self.manager.unreadSessionCount > 0 {
                 AggregateUnreadButton(count: self.manager.unreadSessionCount) {
@@ -575,10 +672,473 @@ struct WorkspaceSwitcher: View {
                     .foregroundStyle(.orange)
                     .accessibilityLabel("\(self.manager.selectedStore.approvals.count) pending approvals")
             }
+            if let collapseToRail {
+                Button(action: collapseToRail) {
+                    Image(systemName: "sidebar.squares.left").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Collapse sidebar to a rail for writing (⌘\\)")
+                .accessibilityLabel("Collapse sidebar to rail")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
+}
+
+/// Pure rules for the collapsible writing rail, kept out of views so they are testable.
+enum WorkspaceRailState {
+    static let storageKey = "workspace.writingRail"
+
+    static func showsRail(eligible: Bool, visibility: NavigationSplitViewVisibility) -> Bool {
+        eligible && visibility == .detailOnly
+    }
+
+    /// What an observed column-visibility change means for the persisted writing mode.
+    /// Expanding the sidebar (system button, ⌃⌘S, swipe) ends writing mode. Observed
+    /// collapses never start it: the system also collapses on its own (portrait, narrow
+    /// windows), so only the explicit rail toggles persist `true`.
+    static func persistedValue(current: Bool, visibility: NavigationSplitViewVisibility) -> Bool? {
+        // In a two-column split, .doubleColumn can be identical to .automatic
+        // (including on macOS 27). Persist only an unambiguous full expansion.
+        current && visibility == .all ? false : nil
+    }
+}
+
+/// Regular-width sidebar header: the Cast mark, the workspace and its connection state, and
+/// the way into writing mode. Workspace switching stays in the title menu.
+#if os(iOS)
+struct WorkspaceSidebarHeader: View {
+    let store: ChatStore
+    let collapseToRail: () -> Void
+
+    private var connection: (text: String, color: Color) {
+        switch self.store.connectionState {
+        case .connected: return ("Connected", .green)
+        case .connecting: return ("Connecting…", .orange)
+        case .waitingForApproval: return ("Approve pairing", .orange)
+        case .needsCredentials: return ("Needs pairing", .orange)
+        case .disconnected: return ("Offline", .red)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            CastBrandMark(size: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(self.store.profile.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Circle().fill(self.connection.color).frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(self.connection.text)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(self.store.profile.name), \(self.connection.text)")
+            Spacer(minLength: 4)
+            Button(action: self.collapseToRail) {
+                Image(systemName: "sidebar.squares.left")
+                    .font(.system(size: 17))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Collapse sidebar to rail")
+            .accessibilityHint("Keeps pinned chats, search and new chat in a slim rail while you write.")
+            .accessibilityIdentifier("sidebar-collapse-to-rail")
+        }
+        .padding(.vertical, 4)
+    }
+}
+#endif
+
+/// The collapsed sidebar: a slim, scrollable column of the actions a writer reaches for
+/// without leaving the keyboard canvas. Pinned chats show project icons or monograms; everything else
+/// stays in the full sidebar one tap (or ⌘\) away.
+struct WorkspaceRail: View {
+    let store: ChatStore
+    let expand: () -> Void
+    let search: () -> Void
+    let showNeedsYou: () -> Void
+    @ScaledMetric(relativeTo: .body) private var scaledWidth: CGFloat = 60
+    @State private var showingNewChat = false
+
+    @State private var movingPin: (key: String, offset: CGFloat)?
+    @State private var iconMenuKey: String?
+    @State private var pinFrames: [String: CGRect] = [:]
+
+    static func monogram(for title: String) -> String {
+        let words = title.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
+        let letters = words.prefix(2).compactMap { $0.first(where: { $0.isLetter || $0.isNumber }) }
+        let text = String(letters).uppercased()
+        return text.isEmpty ? "#" : text
+    }
+
+    var body: some View {
+        let pinned = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }
+        let attention = CastNavigationCounts.needsYou(self.store.workAttentionItems(at: Date()))
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 4) {
+                Button(action: self.expand) {
+                    CastBrandMark(size: 30).frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Show sidebar (⌘\\)")
+                .accessibilityLabel("Show sidebar")
+                .accessibilityIdentifier("rail-expand-sidebar")
+                .padding(.bottom, 4)
+                self.railButton("New chat", systemImage: "square.and.pencil", id: "rail-new-chat") {
+                    self.showingNewChat = true
+                }
+                self.railButton("Search", systemImage: "magnifyingglass", id: "rail-search", action: self.search)
+                if attention > 0 {
+                    self.railButton("Needs you", systemImage: "hand.raised.fill", id: "rail-needs-you", action: self.showNeedsYou)
+                        .overlay(alignment: .topTrailing) {
+                            Text("\(attention)")
+                                .font(.caption2.weight(.bold)).monospacedDigit()
+                                .foregroundStyle(CastBrand.onAccent)
+                                .padding(.horizontal, 4)
+                                .background(Capsule().fill(CastBrand.accent))
+                                .accessibilityHidden(true)
+                        }
+                        .accessibilityValue("\(attention)")
+                }
+                if !pinned.isEmpty {
+                    Divider().frame(width: 28).padding(.vertical, 6)
+                    ForEach(pinned) { row in
+                        self.pinnedButton(row)
+                            .offset(y: movingPin?.key == row.key ? movingPin?.offset ?? 0 : 0)
+                            .background {
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: RailPinFrames.self, value: [row.key: proxy.frame(in: .named("pin-rail"))])
+                                }
+                            }
+                            .zIndex(movingPin?.key == row.key ? 1 : 0)
+                            #if os(iOS)
+                            .overlay {
+                                RailPinTouch(tap: { store.selectFromSidebar(row.key) }) { phase, delta in
+                                    switch phase {
+                                    case .began, .changed: movingPin = (row.key, delta)
+                                    case .ended:
+                                        let center = pinFrames[row.key]?.midY ?? 0
+                                        finishPin(row, at: center + delta, displacement: delta, pins: pinned)
+                                    default: movingPin = nil
+                                    }
+                                }
+                                .accessibilityHidden(true)
+                            }
+                            #else
+                            .simultaneousGesture(
+                                LongPressGesture(minimumDuration: 0.45, maximumDistance: 8)
+                                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("pin-rail")))
+                                    .onChanged { phase in
+                                        if case let .second(true, drag) = phase {
+                                            movingPin = (row.key, drag?.translation.height ?? 0)
+                                        }
+                                    }
+                                    .onEnded { phase in
+                                        if case let .second(true, drag) = phase {
+                                            finishPin(row, at: drag?.location.y ?? 0, displacement: drag?.translation.height ?? 0, pins: pinned)
+                                        } else { movingPin = nil }
+                                    })
+                            #endif
+                    }
+                }
+            }
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+        }
+        .coordinateSpace(name: "pin-rail")
+        .onPreferenceChange(RailPinFrames.self) { pinFrames = $0 }
+        .frame(width: min(max(self.scaledWidth, 60), 84))
+        .background(.bar)
+        .overlay(alignment: .trailing) { Divider() }
+        .sheet(isPresented: self.$showingNewChat) { NewPersonalChatView(store: self.store) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Workspace rail")
+    }
+
+    private func finishPin(_ row: SessionRow, at y: CGFloat, displacement: CGFloat, pins: [SessionRow]) {
+        movingPin = nil
+        guard abs(displacement) >= 10 else {
+            iconMenuKey = row.key
+            return
+        }
+        guard let from = pins.firstIndex(where: { $0.key == row.key }),
+              let to = pins.firstIndex(where: { pin in
+                  guard pin.key != row.key, let frame = pinFrames[pin.key] else { return false }
+                  return abs(frame.midY - y) <= frame.height / 2 + 2
+              }) else { return }
+        withAnimation { store.movePinnedChat(row.key, by: to - from) }
+    }
+
+    private func railButton(_ title: String, systemImage: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #if os(iOS)
+        .hoverEffect(.highlight)
+        #endif
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(id)
+    }
+
+    private func pinnedButton(_ row: SessionRow) -> some View {
+        let title = self.store.chatTitle(row)
+        let selected = SessionKeyMatcher.matches(self.store.selectedSessionKey, row.key)
+        let unread = self.store.unreadCount(for: row.key) > 0 || row.isUnread
+        return RailChatButton(workspace: store.profile.id, row: row, title: title, selected: selected, unread: unread, menuPresented: Binding(
+            get: { iconMenuKey == row.key }, set: { iconMenuKey = $0 ? row.key : nil })) {
+            self.store.selectFromSidebar(row.key)
+        }
+    }
+}
+
+#if os(iOS)
+/// UIKit's discrete hold fails as soon as the finger starts swiping, leaving the scroll
+/// view's pan recognizer in charge. Only a recognized hold can move or drop a pin.
+private struct RailPinTouch: UIViewRepresentable {
+    let tap: () -> Void
+    let update: (UIGestureRecognizer.State, CGFloat) -> Void
+
+    final class Coordinator: NSObject {
+        var parent: RailPinTouch
+        private var startY: CGFloat = 0
+        init(_ parent: RailPinTouch) { self.parent = parent }
+        @objc func tapped() { parent.tap() }
+        @objc func held(_ hold: UILongPressGestureRecognizer) {
+            let y = hold.location(in: hold.view?.window).y
+            if hold.state == .began { startY = y }
+            parent.update(hold.state, y - startY)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
+        hold.minimumPressDuration = 0.45
+        hold.allowableMovement = 8
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(hold)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { context.coordinator.parent = self }
+}
+#endif
+
+private struct RailPinFrames: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newer in newer })
+    }
+}
+
+enum ChatArtwork {
+    static func thumbnail(from source: CGImageSource) throws -> Data {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128
+        ]
+        let data = NSMutableData()
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileReadCorruptFile) }
+        return data as Data
+    }
+
+    static func key(workspace: String, session: String) -> String {
+        "cast.railIcon." + Data(workspace.utf8).base64EncodedString() + "." + Data(session.utf8).base64EncodedString()
+    }
+
+    static func asset(category: String?, title: String) -> String? {
+        for name in [category, title].compactMap({ $0 }) {
+            let normalized = name.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            switch normalized {
+            case "cast": return "CastMark"
+            case "cackles": return "RailCackles"
+            case "runpr", "run pr": return "RailRunPR"
+            case "sidebrain", "side brain": return "RailSidebrain"
+            case "paper pal", "paperpal": return "RailPaperPal"
+            case "hype lab", "hypelab": return "RailHypeLab"
+            default: continue
+            }
+        }
+        return nil
+    }
+
+    static func image(custom: Data, category: String?, title: String) -> Image? {
+        if !custom.isEmpty,
+           let source = CGImageSourceCreateWithData(custom as CFData, nil),
+           let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return Image(decorative: cg, scale: 1)
+        }
+        return asset(category: category, title: title).map { Image($0) }
+    }
+}
+
+struct ChatPhotoPicker: ViewModifier {
+    let iconKey: String?
+    @Binding var isPresented: Bool
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var importFailed = false
+
+    func body(content: Content) -> some View {
+        content
+        .photosPicker(isPresented: $isPresented, selection: $selectedPhoto, matching: .images)
+        .task(id: selectedPhoto) {
+            guard let photo = selectedPhoto, let iconKey else { return }
+            do {
+                guard let bytes = try await photo.loadTransferable(type: Data.self),
+                      let source = CGImageSourceCreateWithData(bytes as CFData, nil)
+                else { throw CocoaError(.fileReadCorruptFile) }
+                try Task.checkCancellation()
+                UserDefaults.standard.set(try ChatArtwork.thumbnail(from: source), forKey: iconKey)
+            } catch {
+                if !Task.isCancelled { importFailed = true }
+            }
+            if !Task.isCancelled { selectedPhoto = nil }
+        }
+        .alert("Couldn’t read that photo", isPresented: $importFailed) { Button("OK", role: .cancel) {} }
+    }
+}
+
+struct ChatListArtwork: View {
+    let title: String
+    let category: String?
+    @AppStorage private var customIcon: Data
+
+    init(workspace: String, row: SessionRow, title: String) {
+        self.title = title
+        self.category = row.category
+        _customIcon = AppStorage(wrappedValue: Data(), ChatArtwork.key(workspace: workspace, session: row.key))
+    }
+
+    var body: some View {
+        if let icon = ChatArtwork.image(custom: customIcon, category: category, title: title) {
+            icon.resizable().scaledToFill().frame(width: 20, height: 20)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+        } else {
+            Image(systemName: "bubble.left").foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct RailChatButton: View {
+    let row: SessionRow
+    let title: String
+    let selected: Bool
+    let unread: Bool
+    let action: () -> Void
+    @Binding var menuPresented: Bool
+    @AppStorage private var customIcon: Data
+    @State private var choosingIcon = false
+    @State private var choosingPhoto = false
+    private let iconKey: String
+    @State private var importFailed = false
+
+    init(workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, menuPresented: Binding<Bool>, action: @escaping () -> Void) {
+        self.row = row
+        self.title = title
+        self.selected = selected
+        self.unread = unread
+        self._menuPresented = menuPresented
+        self.action = action
+        self.iconKey = ChatArtwork.key(workspace: workspace, session: row.key)
+        _customIcon = AppStorage(wrappedValue: Data(), ChatArtwork.key(workspace: workspace, session: row.key))
+    }
+
+    @ViewBuilder private var iconActions: some View {
+            Button("Choose from Photos…", systemImage: "photo.on.rectangle") { choosingPhoto = true }
+            Button("Choose from Files…", systemImage: "folder") { choosingIcon = true }
+            if !customIcon.isEmpty {
+                Button("Use automatic icon", systemImage: "arrow.counterclockwise") { customIcon = Data() }
+            }
+    }
+
+    private var icon: Image? {
+        ChatArtwork.image(custom: customIcon, category: row.category, title: title)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if let icon {
+                    icon.resizable().scaledToFill()
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? CastBrand.accent : .clear, lineWidth: 2))
+                } else {
+                    Text(WorkspaceRail.monogram(for: title))
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .foregroundStyle(selected ? AnyShapeStyle(CastBrand.onAccent) : AnyShapeStyle(.primary))
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(selected ? AnyShapeStyle(CastBrand.accent) : AnyShapeStyle(.quaternary)))
+                }
+            }
+                .overlay(alignment: .topTrailing) {
+                    if unread {
+                        Circle().fill(CastBrand.accent).frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(.background, lineWidth: 1.5))
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #if os(iOS)
+        .hoverEffect(.highlight)
+        #endif
+        #if os(macOS)
+        .contextMenu { iconActions }
+        #endif
+        .confirmationDialog("Chat icon", isPresented: $menuPresented) { iconActions }
+        .accessibilityAction(named: "Change icon") { menuPresented = true }
+        .modifier(ChatPhotoPicker(iconKey: iconKey, isPresented: $choosingPhoto))
+        .fileImporter(isPresented: $choosingIcon, allowedContentTypes: [.image]) { result in
+            do {
+                let url = try result.get()
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw CocoaError(.fileReadCorruptFile) }
+                customIcon = try ChatArtwork.thumbnail(from: source)
+            } catch {
+                if (error as NSError).code != NSUserCancelledError { importFailed = true }
+            }
+        }
+        .alert("Couldn’t read that image", isPresented: $importFailed) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Choose another image file.") }
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityValue(unread ? "Unread" : "")
+        .accessibilityHint("Pinned chat")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+
 }
 
 /// Opens the unread notifications panel, which lists every chat carrying unread state (across
@@ -603,7 +1163,7 @@ private struct AggregateUnreadButton: View {
             .contentShape(Rectangle())
             .background {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(self.isHovered ? Color.accentColor.opacity(0.12) : .clear)
+                    .fill(self.isHovered ? CastBrand.selectionFill : .clear)
             }
             .onHover { self.isHovered = $0 }
             .keyboardShortcut("u", modifiers: [.command, .shift])

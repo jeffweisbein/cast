@@ -49,9 +49,12 @@ struct CastApp: App {
                 includeDevelopmentWorkspaces: false,
                 legacyLocalCredentialAvailable: false))
         } else {
+            ComposerPreferences.migrate(defaults: .standard)
             self._manager = StateObject(wrappedValue: WorkspaceManager())
         }
         #else
+        // Before WorkspaceManager can write any prior-use key on a fresh install.
+        ComposerPreferences.migrate(defaults: .standard)
         self._manager = StateObject(wrappedValue: WorkspaceManager())
         #endif
     }

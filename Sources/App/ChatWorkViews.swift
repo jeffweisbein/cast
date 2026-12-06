@@ -78,11 +78,14 @@ struct PersonalChatRowLabel: View {
     let updated: Date?
     let unread: Bool
     let state: ChatWorkState?
+    var artwork: ChatListArtwork? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
-            Image(systemName: "bubble.left")
+            Group {
+                if let artwork { artwork } else { Image(systemName: "bubble.left") }
+            }
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 18)
                 .padding(.top, 1)
@@ -894,5 +897,178 @@ private struct StoreArtifactRow: View {
                     return MediaThumbnailLoader.downsample(source: source, maxPixel: 900)
                 }.value
             }
+    }
+}
+
+// MARK: - Per-reply activity
+
+/// A quiet entry under a reply that opens the activity inspector. Exists only when the turn
+/// recorded tool calls, so its count is always real.
+struct ReplyActivityChip: View {
+    let activity: ReplyActivity
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: self.action) {
+            Label {
+                Text(self.activity.stepSummary)
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: "list.bullet.rectangle")
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(self.isSelected ? AnyShapeStyle(CastBrand.accent) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule().fill(self.isSelected ? AnyShapeStyle(CastBrand.chipFill) : AnyShapeStyle(.quaternary.opacity(0.5))))
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show the tool steps recorded for this reply")
+        .accessibilityLabel("Reply activity, \(self.activity.stepSummary)")
+        .accessibilityValue(self.activity.countSummary)
+        .accessibilityHint("Opens the recorded tool steps for this reply.")
+        .accessibilityAddTraits(self.isSelected ? .isSelected : [])
+        .accessibilityIdentifier("reply-activity-\(self.activity.id)")
+    }
+}
+
+/// Trailing inspector (a sheet on compact iPhone) listing exactly what the transcript
+/// recorded for one reply's turn. Missing fields are omitted, never estimated.
+struct ReplyActivityInspector: View {
+    let store: ChatStore
+    let replyID: String
+
+    var body: some View {
+        #if os(iOS)
+        NavigationStack {
+            self.content
+                .navigationTitle("Reply activity")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { self.store.activityInspectorReplyID = nil }
+                    }
+                }
+        }
+        #else
+        VStack(spacing: 0) {
+            HStack {
+                Text("Reply activity").font(.headline)
+                Spacer()
+                Button {
+                    self.store.activityInspectorReplyID = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Close reply activity")
+                .accessibilityLabel("Close reply activity")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            Divider()
+            self.content
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if let activity = self.store.replyActivityIndex.activity(id: self.replyID) {
+            List {
+                if let prompt = activity.promptExcerpt {
+                    Section("Prompt") {
+                        Text(prompt)
+                            .font(.callout)
+                            .lineLimit(4)
+                            .textSelection(.enabled)
+                    }
+                }
+                Section("Summary") {
+                    LabeledContent("Tool steps", value: "\(activity.records.count)")
+                    if let elapsed = activity.elapsed {
+                        LabeledContent("Prompt to reply", value: Self.durationText(elapsed))
+                    }
+                    ForEach(activity.models, id: \.self) { model in
+                        LabeledContent("Reported model", value: model)
+                    }
+                }
+                Section {
+                    ForEach(Array(activity.records.enumerated()), id: \.element.id) { offset, record in
+                        ReplyActivityRecordRow(index: offset + 1, record: record)
+                    }
+                } header: {
+                    Text("Recorded steps")
+                } footer: {
+                    Text("Only tool calls recorded in this conversation are listed.")
+                }
+                Section {
+                    CopyBlockButton(text: activity.records.map(\.displayName).joined(separator: "\n"),
+                                    label: "Copy step names", accessibilityName: "Copy step names")
+                }
+            }
+            #if os(iOS)
+            .listStyle(.insetGrouped)
+            #else
+            .listStyle(.inset)
+            #endif
+        } else {
+            ContentUnavailableView(
+                "No recorded activity",
+                systemImage: "list.bullet.rectangle",
+                description: Text("This reply isn't in the loaded conversation, or it recorded no tool steps."))
+        }
+    }
+
+    static func durationText(_ seconds: TimeInterval) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = seconds >= 3600 ? [.hour, .minute] : seconds >= 60 ? [.minute, .second] : [.second]
+        formatter.unitsStyle = .abbreviated
+        return formatter.string(from: seconds) ?? "\(Int(seconds))s"
+    }
+}
+
+private struct ReplyActivityRecordRow: View {
+    let index: Int
+    let record: ReplyActivityRecord
+
+    private var symbol: String {
+        let name = self.record.name.lowercased()
+        if name.contains("bash") || name.contains("exec") || name.contains("shell") { return "terminal" }
+        if ["read", "view"].contains(name) { return "doc.text" }
+        if ["edit", "write", "multiedit", "notebookedit"].contains(name) { return "pencil.line" }
+        if name.contains("grep") || name.contains("search") || name.contains("glob") { return "magnifyingglass" }
+        if name.contains("web") || name.contains("fetch") || name.contains("browser") { return "globe" }
+        return "wrench.and.screwdriver"
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: self.symbol)
+                .foregroundStyle(CastBrand.accent)
+                .frame(width: 20)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(self.record.displayName).font(.callout.weight(.semibold))
+                if let summary = self.record.summary {
+                    Text(summary)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Step \(self.index), \(self.record.displayName)")
+        .accessibilityValue(self.record.summary ?? "")
     }
 }
