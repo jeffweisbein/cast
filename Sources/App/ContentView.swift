@@ -770,7 +770,7 @@ struct WorkspaceRail: View {
     @ScaledMetric(relativeTo: .body) private var scaledWidth: CGFloat = 60
     @State private var showingNewChat = false
 
-    @GestureState private var movingPin: (key: String, offset: CGFloat)?
+    @State private var movingPin: (key: String, start: CGFloat, offset: CGFloat)?
     @State private var iconMenuKey: String?
     @State private var pinFrames: [String: CGRect] = [:]
 
@@ -821,34 +821,38 @@ struct WorkspaceRail: View {
                             }
                             .offset(y: movingPin?.key == row.key ? movingPin?.offset ?? 0 : 0)
                             .zIndex(movingPin?.key == row.key ? 1 : 0)
+                            #if os(iOS)
+                            .gesture(RailPinHold { phase, y in
+                                switch phase {
+                                case .began: movingPin = (row.key, y, 0)
+                                case .changed:
+                                    if let current = movingPin { movingPin = (row.key, current.start, y - current.start) }
+                                case .ended:
+                                    finishPin(row, at: y, displacement: y - (movingPin?.start ?? y), pins: pinned)
+                                default: movingPin = nil
+                                }
+                            })
+                            #else
                             .simultaneousGesture(
                                 LongPressGesture(minimumDuration: 0.45, maximumDistance: 8)
                                     .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("pin-rail")))
-                                    .updating($movingPin) { phase, state, _ in
+                                    .onChanged { phase in
                                         if case let .second(true, drag) = phase {
-                                            state = (row.key, drag?.translation.height ?? 0)
+                                            movingPin = (row.key, 0, drag?.translation.height ?? 0)
                                         }
                                     }
                                     .onEnded { phase in
-                                        guard case let .second(true, drag) = phase else { return }
-                                        guard let drag, abs(drag.translation.height) >= 10 else {
-                                            iconMenuKey = row.key
-                                            return
-                                        }
-                                        guard let from = pinned.firstIndex(where: { $0.key == row.key }),
-                                              let to = pinned.firstIndex(where: { pin in
-                                                  guard let frame = pinFrames[pin.key], pin.key != row.key else { return false }
-                                                  return abs(frame.midY - drag.location.y) <= frame.height / 2 + 2
-                                              }) else { return }
-                                        withAnimation { store.movePinnedChat(row.key, by: to - from) }
+                                        if case let .second(true, drag) = phase {
+                                            finishPin(row, at: drag?.location.y ?? 0, displacement: drag?.translation.height ?? 0, pins: pinned)
+                                        } else { movingPin = nil }
                                     })
+                            #endif
                     }
                 }
             }
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
         }
-        .scrollDisabled(movingPin != nil)
         .coordinateSpace(name: "pin-rail")
         .onPreferenceChange(RailPinFrames.self) { pinFrames = $0 }
         .frame(width: min(max(self.scaledWidth, 60), 84))
@@ -857,6 +861,20 @@ struct WorkspaceRail: View {
         .sheet(isPresented: self.$showingNewChat) { NewPersonalChatView(store: self.store) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Workspace rail")
+    }
+
+    private func finishPin(_ row: SessionRow, at y: CGFloat, displacement: CGFloat, pins: [SessionRow]) {
+        movingPin = nil
+        guard abs(displacement) >= 10 else {
+            iconMenuKey = row.key
+            return
+        }
+        guard let from = pins.firstIndex(where: { $0.key == row.key }),
+              let to = pins.firstIndex(where: { pin in
+                  guard pin.key != row.key, let frame = pinFrames[pin.key] else { return false }
+                  return abs(frame.midY - y) <= frame.height / 2 + 2
+              }) else { return }
+        withAnimation { store.movePinnedChat(row.key, by: to - from) }
     }
 
     private func railButton(_ title: String, systemImage: String, id: String, action: @escaping () -> Void) -> some View {
@@ -886,6 +904,25 @@ struct WorkspaceRail: View {
         }
     }
 }
+
+#if os(iOS)
+/// UIKit's discrete hold fails as soon as the finger starts swiping, leaving the scroll
+/// view's pan recognizer in charge. Only a recognized hold can move or drop a pin.
+private struct RailPinHold: UIGestureRecognizerRepresentable {
+    let update: (UIGestureRecognizer.State, CGFloat) -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
+        let hold = UILongPressGestureRecognizer()
+        hold.minimumPressDuration = 0.45
+        hold.allowableMovement = 8
+        return hold
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
+        update(recognizer.state, context.converter.location(in: .named("pin-rail")).y)
+    }
+}
+#endif
 
 private struct RailPinFrames: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]

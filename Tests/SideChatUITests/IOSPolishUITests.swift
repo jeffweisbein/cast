@@ -201,9 +201,10 @@ final class IOSPolishUITests: XCTestCase {
         let cast = rail.buttons["Cast"]
         let cackles = rail.buttons["Cackles"]
         let runpr = rail.buttons["RunPR"]
+        XCTAssertGreaterThan(rail.buttons.count, 24, "Fixture must overflow the viewport")
         let originalY = cast.frame.midY
         runpr.press(forDuration: 0.05, thenDragTo: cast)
-        XCTAssertLessThan(cast.frame.midY, originalY - 25)
+        XCTAssertLessThan(cast.frame.midY, originalY - 25, rail.debugDescription)
         XCTAssertLessThan(cast.frame.midY, cackles.frame.midY)
         XCTAssertLessThan(cackles.frame.midY, runpr.frame.midY)
     }
