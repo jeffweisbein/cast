@@ -193,6 +193,21 @@ final class IOSPolishUITests: XCTestCase {
         }
     }
 
+    func testQuickSwipeOverPinScrollsWithoutReordering() {
+        let app = launch(["--long-rail-fixture"])
+        defer { app.terminate() }
+        app.buttons["sidebar-collapse-to-rail"].tap()
+        let rail = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Workspace rail")).firstMatch
+        let cast = rail.buttons["Cast"]
+        let cackles = rail.buttons["Cackles"]
+        let runpr = rail.buttons["RunPR"]
+        let originalY = cast.frame.midY
+        runpr.press(forDuration: 0.05, thenDragTo: cast)
+        XCTAssertLessThan(cast.frame.midY, originalY - 25)
+        XCTAssertLessThan(cast.frame.midY, cackles.frame.midY)
+        XCTAssertLessThan(cackles.frame.midY, runpr.frame.midY)
+    }
+
     func testDragPinnedChatAndOpenPhotos() {
         let app = launch()
         defer { app.terminate() }
@@ -201,7 +216,7 @@ final class IOSPolishUITests: XCTestCase {
         let cast = rail.buttons["Cast"]
         let runpr = rail.buttons["RunPR"]
         XCTAssertLessThan(cast.frame.midY, runpr.frame.midY)
-        cast.press(forDuration: 0.1, thenDragTo: runpr)
+        cast.press(forDuration: 0.8, thenDragTo: runpr)
         let reordered = NSPredicate { _, _ in cast.frame.midY > runpr.frame.midY }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: reordered, object: app)], timeout: 5), .completed)
         cast.press(forDuration: 1)

@@ -771,6 +771,7 @@ struct WorkspaceRail: View {
     @State private var showingNewChat = false
 
     @GestureState private var movingPin: (key: String, offset: CGFloat)?
+    @State private var iconMenuKey: String?
     @State private var pinFrames: [String: CGRect] = [:]
 
     static func monogram(for title: String) -> String {
@@ -820,17 +821,25 @@ struct WorkspaceRail: View {
                             }
                             .offset(y: movingPin?.key == row.key ? movingPin?.offset ?? 0 : 0)
                             .zIndex(movingPin?.key == row.key ? 1 : 0)
-                            .highPriorityGesture(
-                                DragGesture(minimumDistance: 10, coordinateSpace: .named("pin-rail"))
-                                    .updating($movingPin) { value, state, _ in state = (row.key, value.translation.height) }
-                                    .onEnded { value in
+                            .simultaneousGesture(
+                                LongPressGesture(minimumDuration: 0.45, maximumDistance: 8)
+                                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("pin-rail")))
+                                    .updating($movingPin) { phase, state, _ in
+                                        if case let .second(true, drag) = phase {
+                                            state = (row.key, drag?.translation.height ?? 0)
+                                        }
+                                    }
+                                    .onEnded { phase in
+                                        guard case let .second(true, drag) = phase else { return }
+                                        guard let drag, abs(drag.translation.height) >= 10 else {
+                                            iconMenuKey = row.key
+                                            return
+                                        }
                                         guard let from = pinned.firstIndex(where: { $0.key == row.key }),
-                                              let target = pinned.enumerated().filter({ $0.offset != from }).min(by: {
-                                                  abs((pinFrames[$0.element.key]?.midY ?? .infinity) - value.location.y) <
-                                                  abs((pinFrames[$1.element.key]?.midY ?? .infinity) - value.location.y)
-                                              }), let frame = pinFrames[target.element.key],
-                                              abs(value.location.y - frame.midY) <= frame.height / 2 + 2 else { return }
-                                        let to = target.offset
+                                              let to = pinned.firstIndex(where: { pin in
+                                                  guard let frame = pinFrames[pin.key], pin.key != row.key else { return false }
+                                                  return abs(frame.midY - drag.location.y) <= frame.height / 2 + 2
+                                              }) else { return }
                                         withAnimation { store.movePinnedChat(row.key, by: to - from) }
                                     })
                     }
@@ -839,6 +848,7 @@ struct WorkspaceRail: View {
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
         }
+        .scrollDisabled(movingPin != nil)
         .coordinateSpace(name: "pin-rail")
         .onPreferenceChange(RailPinFrames.self) { pinFrames = $0 }
         .frame(width: min(max(self.scaledWidth, 60), 84))
@@ -870,7 +880,8 @@ struct WorkspaceRail: View {
         let title = self.store.chatTitle(row)
         let selected = SessionKeyMatcher.matches(self.store.selectedSessionKey, row.key)
         let unread = self.store.unreadCount(for: row.key) > 0 || row.isUnread
-        return RailChatButton(workspace: store.profile.id, row: row, title: title, selected: selected, unread: unread) {
+        return RailChatButton(workspace: store.profile.id, row: row, title: title, selected: selected, unread: unread, menuPresented: Binding(
+            get: { iconMenuKey == row.key }, set: { iconMenuKey = $0 ? row.key : nil })) {
             self.store.selectFromSidebar(row.key)
         }
     }
@@ -982,20 +993,30 @@ private struct RailChatButton: View {
     let selected: Bool
     let unread: Bool
     let action: () -> Void
+    @Binding var menuPresented: Bool
     @AppStorage private var customIcon: Data
     @State private var choosingIcon = false
     @State private var choosingPhoto = false
     private let iconKey: String
     @State private var importFailed = false
 
-    init(workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, action: @escaping () -> Void) {
+    init(workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, menuPresented: Binding<Bool>, action: @escaping () -> Void) {
         self.row = row
         self.title = title
         self.selected = selected
         self.unread = unread
+        self._menuPresented = menuPresented
         self.action = action
         self.iconKey = ChatArtwork.key(workspace: workspace, session: row.key)
         _customIcon = AppStorage(wrappedValue: Data(), ChatArtwork.key(workspace: workspace, session: row.key))
+    }
+
+    @ViewBuilder private var iconActions: some View {
+            Button("Choose from Photos…", systemImage: "photo.on.rectangle") { choosingPhoto = true }
+            Button("Choose from Files…", systemImage: "folder") { choosingIcon = true }
+            if !customIcon.isEmpty {
+                Button("Use automatic icon", systemImage: "arrow.counterclockwise") { customIcon = Data() }
+            }
     }
 
     private var icon: Image? {
@@ -1033,13 +1054,11 @@ private struct RailChatButton: View {
         #if os(iOS)
         .hoverEffect(.highlight)
         #endif
-        .contextMenu {
-            Button("Choose from Photos…", systemImage: "photo.on.rectangle") { choosingPhoto = true }
-            Button("Choose from Files…", systemImage: "folder") { choosingIcon = true }
-            if !customIcon.isEmpty {
-                Button("Use automatic icon", systemImage: "arrow.counterclockwise") { customIcon = Data() }
-            }
-        }
+        #if os(macOS)
+        .contextMenu { iconActions }
+        #endif
+        .confirmationDialog("Chat icon", isPresented: $menuPresented) { iconActions }
+        .accessibilityAction(named: "Change icon") { menuPresented = true }
         .modifier(ChatPhotoPicker(iconKey: iconKey, isPresented: $choosingPhoto))
         .fileImporter(isPresented: $choosingIcon, allowedContentTypes: [.image]) { result in
             do {

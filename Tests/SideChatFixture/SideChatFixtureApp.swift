@@ -264,7 +264,8 @@ struct FixtureLargeText: ViewModifier {
              "agentStatus": ["note": "Pick a headline", "attention": "input", "expiresAt": now + 3_600_000]],
             ["key": general, "sessionId": "general-id", "displayName": "General"],
         ]
-        for index in 0..<12 {
+        let longRail = ProcessInfo.processInfo.arguments.contains("--long-rail-fixture")
+        for index in 0..<(longRail ? 48 : 12) {
             rows.append(["key": "agent:main:probe-\(index)", "sessionId": "probe-\(index)",
                          "displayName": "Unrelated diagnostic probe \(index)", "category": "General"])
         }
@@ -319,7 +320,8 @@ struct FixtureLargeText: ViewModifier {
             UserDefaults.standard.set(icon, forKey: "cast.railIcon." + key)
         }
         // The operator's own pinned order, deliberately not alphabetical or by activity.
-        for (index, key) in [cast, cackles, runpr, general].enumerated() {
+        let extraPins = longRail ? (0..<48).map { "agent:main:probe-\($0)" } : []
+        for (index, key) in ([cast, cackles, runpr, general] + extraPins).enumerated() {
             store.updatePersonalChat(key) { $0.kept = true; $0.pinned = true; $0.rank = Double(index) }
         }
     }
