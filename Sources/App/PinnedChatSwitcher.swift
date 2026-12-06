@@ -1,5 +1,40 @@
 import SwiftUI
 
+/// ⌘1…⌘9 for pinned chats on the Mac (the iPad's hardware-keyboard ⌘1–3 pick tabs instead).
+/// Pure so the mapping is unit-tested: the nth pinned chat, in the rail's order, gets digit
+/// n; duplicates of one conversation (aliased session keys) count once.
+enum PinnedShortcut {
+    static let limit = 9
+
+    /// The pinned keys that get a shortcut, in order, capped at nine.
+    static func targets(_ pinnedKeys: [String]) -> [String] {
+        var seen = Set<String>()
+        return Array(pinnedKeys.filter { seen.insert(SessionKeyMatcher.canonical($0)).inserted }.prefix(self.limit))
+    }
+
+    /// "1"…"9" for indexes 0…8; nil beyond, so a tenth pin never steals another binding.
+    static func digit(forIndex index: Int) -> Character? {
+        guard (0..<self.limit).contains(index) else { return nil }
+        return Character(String(index + 1))
+    }
+
+    static func keyEquivalent(forIndex index: Int) -> KeyEquivalent? {
+        self.digit(forIndex: index).map { KeyEquivalent($0) }
+    }
+
+    /// The key a pressed digit selects, or nil when there are fewer pins (or it isn't 1…9).
+    static func target(forDigit digit: Character, in pinnedKeys: [String]) -> String? {
+        guard let value = digit.wholeNumberValue, (1...self.limit).contains(value) else { return nil }
+        let targets = self.targets(pinnedKeys)
+        return value <= targets.count ? targets[value - 1] : nil
+    }
+
+    /// Menu-style hint shown beside a pinned row, e.g. "⌘2".
+    static func label(forIndex index: Int) -> String? {
+        self.digit(forIndex: index).map { "⌘\($0)" }
+    }
+}
+
 /// Transient chooser for pinned chats, in the user's pinned order, ending with New chat.
 /// Grows up from the bottom controls (or down from the chat's leading toolbar item).
 struct PinnedChatSwitcher: View {

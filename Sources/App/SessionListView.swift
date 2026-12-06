@@ -48,7 +48,11 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     }
 
     @State private var iconPhotoKey: String?
-    @State private var choosingIconPhoto = false
+    @State private var iconSource: ChatIconSource?
+    #if os(macOS)
+    /// The row under the pointer; its "…" button shows only then (or when selected).
+    @State private var hoveredRowKey: String?
+    #endif
     @State private var managing = false
     @State private var renaming: SessionRow?
     @State private var renameText = ""
@@ -97,9 +101,13 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
             store.dismissChatCleanup()
         }
-        .modifier(ChatPhotoPicker(iconKey: iconPhotoKey, isPresented: $choosingIconPhoto))
+        .modifier(ChatIconPicker(iconKey: iconPhotoKey, source: $iconSource))
         .sheet(isPresented: $managing) { ManagePersonalChatsView(store: store) }
+        #if os(iOS)
+        // The Mac presents New chat from the window (WorkspaceContentView) so it also opens
+        // while the sidebar is collapsed to the rail.
         .sheet(isPresented: $store.newPersonalChatPresented) { NewPersonalChatView(store: store) }
+        #endif
         .alert("Rename chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Chat name", text: $renameText)
             Button("Cancel", role: .cancel) { renaming = nil }
@@ -224,7 +232,10 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         }
         .buttonStyle(.plain).help("New chat")
         .accessibilityLabel("New chat").accessibilityIdentifier("personal-new-chat")
+        #if os(iOS)
+        // The Mac binds ⌘N once, in the File menu (CastWorkspaceCommands).
         .keyboardShortcut("n", modifiers: .command)
+        #endif
     }
 
     @ViewBuilder private func chatRows(compact: Bool, states: [String: ChatWorkState]) -> some View {
@@ -307,7 +318,15 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                     artwork: ChatListArtwork(workspace: store.profile.id, row: row, title: store.chatTitle(row)))
             }.buttonStyle(.plain).accessibilityIdentifier("personal-chat-" + row.key)
             Menu { actions(row) } label: {
+                #if os(macOS)
+                // Hover/selection only on the Mac; the menu itself stays in place (and in the
+                // accessibility tree), only its glyph fades, so the row never shifts.
+                Image(systemName: "ellipsis").foregroundColor(colorScheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.6))
+                    .opacity(showsActionsButton(row) ? 1 : 0)
+                    .frame(width: 28, height: 28).contentShape(Rectangle())
+                #else
                 Image(systemName: "ellipsis").foregroundColor(colorScheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.6)).frame(width: 44, height: 44).contentShape(Rectangle())
+                #endif
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 #if os(macOS)
                 // AppKit's borderless menu ignores the SwiftUI label tint in a dark sidebar.
@@ -322,12 +341,22 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
         .accessibilityAddTraits(isSelected(row) ? .isSelected : [])
         .contextMenu { actions(row) }
+        #if os(macOS)
+        .onHover { hovering in
+            if hovering { hoveredRowKey = row.key } else if hoveredRowKey == row.key { hoveredRowKey = nil }
+        }
+        #endif
         #if os(iOS)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("Archive", systemImage: "archivebox") { store.cleanupPersonalChat(row.key, archive: true) }.tint(.orange)
         }
         #endif
     }
+    #if os(macOS)
+    private func showsActionsButton(_ row: SessionRow) -> Bool {
+        hoveredRowKey == row.key || isSelected(row)
+    }
+    #endif
     private func isSelected(_ row: SessionRow) -> Bool {
         store.isSideChatPresented ? store.sideChat?.sessionKey == row.key : store.selectedSessionKey == row.key
     }
@@ -340,9 +369,13 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
             Button("Move down", systemImage: "arrow.down") { store.movePinnedChat(row.key, by: 1) }
                 .disabled(workFilter != .all)
         }
-        Button("Choose icon from Photos…", systemImage: "photo.on.rectangle") {
-            iconPhotoKey = ChatArtwork.key(workspace: store.profile.id, session: row.key)
-            choosingIconPhoto = true
+        // Same icon choices as a rail pin (Files, Photos, automatic), from one shared helper.
+        let iconKey = ChatArtwork.key(workspace: store.profile.id, session: row.key)
+        Menu("Chat icon", systemImage: "photo.on.rectangle") {
+            ChatIconMenuItems(iconKey: iconKey) { source in
+                iconPhotoKey = iconKey
+                iconSource = source
+            }
         }
         Button("Rename", systemImage: "pencil") { renameText = store.chatTitle(row); renaming = row }
         Button(store.isSessionMuted(row.key) ? "Unmute" : "Mute", systemImage: "bell.slash") { store.setSessionMuted(!store.isSessionMuted(row.key), sessionKey: row.key) }

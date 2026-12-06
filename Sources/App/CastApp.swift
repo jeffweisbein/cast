@@ -85,6 +85,8 @@ struct CastApp: App {
         .defaultSize(width: 1120, height: 780)
         .commands {
             CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
+            // ⌘N, ⌘K, ⇧⌘A, ⌘\ and ⌘1…⌘9 act on the focused workspace window.
+            CastWorkspaceCommands()
             CommandMenu("Diagnostics") {
                 Button("Reveal Hang Diagnostics in Finder") {
                     let fileURL = MainThreadWatchdog.fileURL
