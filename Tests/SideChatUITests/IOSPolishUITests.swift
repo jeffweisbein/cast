@@ -220,7 +220,7 @@ final class IOSPolishUITests: XCTestCase {
         let reordered = NSPredicate { _, _ in cast.frame.midY > runpr.frame.midY }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: reordered, object: app)], timeout: 5), .completed)
         cast.press(forDuration: 1)
-        app.buttons["Choose from Photos…"].tap()
+        app.buttons["Choose from Photos…"].firstMatch.tap()
         XCTAssertTrue(app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 8))
     }
 
@@ -234,11 +234,11 @@ final class IOSPolishUITests: XCTestCase {
         let pin = rail.buttons["Cast"]
         XCTAssertTrue(pin.waitForExistence(timeout: 5), app.debugDescription)
         pin.press(forDuration: 1)
-        let reset = app.buttons["Use automatic icon"]
+        let reset = app.buttons["Use automatic icon"].firstMatch
         XCTAssertTrue(reset.waitForExistence(timeout: 5), app.debugDescription)
         reset.tap()
         pin.press(forDuration: 1)
-        let change = app.buttons["Choose from Files…"]
+        let change = app.buttons["Choose from Files…"].firstMatch
         XCTAssertTrue(change.waitForExistence(timeout: 5))
         XCTAssertFalse(reset.exists)
         change.tap()
