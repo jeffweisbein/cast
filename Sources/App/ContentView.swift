@@ -770,7 +770,7 @@ struct WorkspaceRail: View {
     @ScaledMetric(relativeTo: .body) private var scaledWidth: CGFloat = 60
     @State private var showingNewChat = false
 
-    @State private var movingPin: (key: String, start: CGFloat, offset: CGFloat)?
+    @State private var movingPin: (key: String, offset: CGFloat)?
     @State private var iconMenuKey: String?
     @State private var pinFrames: [String: CGRect] = [:]
 
@@ -814,31 +814,33 @@ struct WorkspaceRail: View {
                     Divider().frame(width: 28).padding(.vertical, 6)
                     ForEach(pinned) { row in
                         self.pinnedButton(row)
+                            .offset(y: movingPin?.key == row.key ? movingPin?.offset ?? 0 : 0)
                             .background {
                                 GeometryReader { proxy in
                                     Color.clear.preference(key: RailPinFrames.self, value: [row.key: proxy.frame(in: .named("pin-rail"))])
                                 }
                             }
-                            .offset(y: movingPin?.key == row.key ? movingPin?.offset ?? 0 : 0)
                             .zIndex(movingPin?.key == row.key ? 1 : 0)
                             #if os(iOS)
-                            .gesture(RailPinHold { phase, y in
-                                switch phase {
-                                case .began: movingPin = (row.key, y, 0)
-                                case .changed:
-                                    if let current = movingPin { movingPin = (row.key, current.start, y - current.start) }
-                                case .ended:
-                                    finishPin(row, at: y, displacement: y - (movingPin?.start ?? y), pins: pinned)
-                                default: movingPin = nil
+                            .overlay {
+                                RailPinTouch(tap: { store.selectFromSidebar(row.key) }) { phase, delta in
+                                    switch phase {
+                                    case .began, .changed: movingPin = (row.key, delta)
+                                    case .ended:
+                                        let center = pinFrames[row.key]?.midY ?? 0
+                                        finishPin(row, at: center + delta, displacement: delta, pins: pinned)
+                                    default: movingPin = nil
+                                    }
                                 }
-                            })
+                                .accessibilityHidden(true)
+                            }
                             #else
                             .simultaneousGesture(
                                 LongPressGesture(minimumDuration: 0.45, maximumDistance: 8)
                                     .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("pin-rail")))
                                     .onChanged { phase in
                                         if case let .second(true, drag) = phase {
-                                            movingPin = (row.key, 0, drag?.translation.height ?? 0)
+                                            movingPin = (row.key, drag?.translation.height ?? 0)
                                         }
                                     }
                                     .onEnded { phase in
@@ -908,19 +910,37 @@ struct WorkspaceRail: View {
 #if os(iOS)
 /// UIKit's discrete hold fails as soon as the finger starts swiping, leaving the scroll
 /// view's pan recognizer in charge. Only a recognized hold can move or drop a pin.
-private struct RailPinHold: UIGestureRecognizerRepresentable {
+private struct RailPinTouch: UIViewRepresentable {
+    let tap: () -> Void
     let update: (UIGestureRecognizer.State, CGFloat) -> Void
 
-    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
-        let hold = UILongPressGestureRecognizer()
-        hold.minimumPressDuration = 0.45
-        hold.allowableMovement = 8
-        return hold
+    final class Coordinator: NSObject {
+        var parent: RailPinTouch
+        private var startY: CGFloat = 0
+        init(_ parent: RailPinTouch) { self.parent = parent }
+        @objc func tapped() { parent.tap() }
+        @objc func held(_ hold: UILongPressGestureRecognizer) {
+            let y = hold.location(in: hold.view?.window).y
+            if hold.state == .began { startY = y }
+            parent.update(hold.state, y - startY)
+        }
     }
 
-    func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
-        update(recognizer.state, context.converter.location(in: .named("pin-rail")).y)
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
+        hold.minimumPressDuration = 0.45
+        hold.allowableMovement = 8
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(hold)
+        view.addGestureRecognizer(tap)
+        return view
     }
+
+    func updateUIView(_ view: UIView, context: Context) { context.coordinator.parent = self }
 }
 #endif
 
