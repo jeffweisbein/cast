@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// Native offline fixture: production sidebar, inspector and disk store. No manager,
 /// credentials, client, push registration or startup task can reach a gateway.
@@ -316,7 +319,12 @@ struct FixtureLargeText: ViewModifier {
         }
         if ProcessInfo.processInfo.arguments.contains("--custom-rail-icon-fixture") {
             let key = Data(profile.id.utf8).base64EncodedString() + "." + Data(cast.utf8).base64EncodedString()
+            #if os(iOS)
             let icon = UIImage(systemName: "star.fill")!.pngData()!
+            #else
+            let symbol = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)!
+            let icon = NSBitmapImageRep(data: symbol.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+            #endif
             UserDefaults.standard.set(icon, forKey: "cast.railIcon." + key)
         }
         // The operator's own pinned order, deliberately not alphabetical or by activity.

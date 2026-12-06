@@ -1,6 +1,11 @@
 #if os(macOS)
 import AppKit
 
+extension Notification.Name {
+    /// Asks the chat composer to take the keyboard back, e.g. after Find closes.
+    static let castRestoreComposerFocus = Notification.Name("CastRestoreComposerFocus")
+}
+
 /// Restore the chat insertion point on activation, after AppKit has delivered
 /// the click that activated the window. Never compete with another text editor.
 final class MacOSComposerTextView: NSTextView {
@@ -33,6 +38,9 @@ final class MacOSComposerTextView: NSTextView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(activationChanged),
             name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(activationChanged),
+            name: .castRestoreComposerFocus, object: nil)
         requestComposerFocus()
     }
 

@@ -186,24 +186,6 @@ struct WorkspaceContentView: View {
         .padding(.bottom, 8)
     }
 
-    /// What the app menu can do in this window. Rebuilt with the view so titles, pinned
-    /// chats and the busy state stay current; see `CastWorkspaceCommands`.
-    private var commandActions: CastWorkspaceCommandActions {
-        let pinned = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }
-        let titles = Dictionary(pinned.map { ($0.key, self.store.chatTitle($0)) }, uniquingKeysWith: { first, _ in first })
-        return CastWorkspaceCommandActions(
-            newChat: { self.store.newPersonalChatPresented = true },
-            search: { self.showingSearch = true },
-            needsYou: { self.showingNeedsYou = true },
-            results: { self.showingResults = true },
-            toggleRail: { self.setWritingRail(!self.writingRail) },
-            railTitle: self.writingRail ? "Show Sidebar" : "Collapse Sidebar to Rail",
-            pinned: PinnedShortcut.targets(pinned.map(\.key)).map { (key: $0, title: titles[$0] ?? $0) },
-            selectPinned: { self.store.selectFromSidebar($0) },
-            // A second sheet can't stack on the first; menu items wait until it closes.
-            isPresentingSheet: self.isPresentingSheet)
-    }
-
     private var isPresentingSheet: Bool {
         self.showingNotificationCenter || self.showingActivity || self.showingNeedsYou || self.showingResults
             || self.showingDeliverables || self.showingDownloads || self.showingStatus || self.showingSearch
@@ -412,7 +394,18 @@ struct WorkspaceContentView: View {
                                     set: { self.store.newPersonalChatPresented = $0 })) {
             NewPersonalChatView(store: self.store)
         }
-        .focusedSceneValue(\.castWorkspaceCommands, self.commandActions)
+        .background {
+            CastCommandsPublisher(
+                store: self.store,
+                isPresentingSheet: self.isPresentingSheet,
+                writingRail: self.writingRail,
+                newChat: { self.store.newPersonalChatPresented = true },
+                search: { self.showingSearch = true },
+                needsYou: { self.showingNeedsYou = true },
+                results: { self.showingResults = true },
+                toggleRail: { self.setWritingRail(!self.writingRail) })
+                .equatable()
+        }
         #endif
     }
 
@@ -689,6 +682,46 @@ struct CastWorkspaceCommandActions {
     var isPresentingSheet: Bool
 }
 
+/// Publishes the window's menu actions from its own small view. Pinned chats and titles
+/// are read here, so the menu follows the sidebar without making `WorkspaceContentView`
+/// rebuild them on every redraw; equality on the inputs that matter keeps parent redraws
+/// from reaching this body at all.
+private struct CastCommandsPublisher: View, Equatable {
+    let store: ChatStore
+    let isPresentingSheet: Bool
+    let writingRail: Bool
+    let newChat: () -> Void
+    let search: () -> Void
+    let needsYou: () -> Void
+    let results: () -> Void
+    let toggleRail: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.store === rhs.store && lhs.isPresentingSheet == rhs.isPresentingSheet
+            && lhs.writingRail == rhs.writingRail
+    }
+
+    var body: some View {
+        let pinned = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }
+        let titles = Dictionary(pinned.map { ($0.key, self.store.chatTitle($0)) }, uniquingKeysWith: { first, _ in first })
+        let store = self.store
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .focusedSceneValue(\.castWorkspaceCommands, CastWorkspaceCommandActions(
+                newChat: self.newChat,
+                search: self.search,
+                needsYou: self.needsYou,
+                results: self.results,
+                toggleRail: self.toggleRail,
+                railTitle: self.writingRail ? "Show Sidebar" : "Collapse Sidebar to Rail",
+                pinned: PinnedShortcut.targets(pinned.map(\.key)).map { (key: $0, title: titles[$0] ?? $0) },
+                selectPinned: { store.selectFromSidebar($0) },
+                // A second sheet can't stack on the first; menu items wait until it closes.
+                isPresentingSheet: self.isPresentingSheet))
+    }
+}
+
 private struct CastWorkspaceCommandsKey: FocusedValueKey {
     typealias Value = CastWorkspaceCommandActions
 }
@@ -710,10 +743,22 @@ struct CastWorkspaceCommands: Commands {
         self.actions.flatMap { $0.isPresentingSheet ? nil : $0 }
     }
 
+    /// Runs a menu action only while the window has no sheet up. Sheets opened inside the
+    /// chat or sidebar (questions, library, rename, icon pickers…) aren't in
+    /// `isPresentingSheet`, so the key window is checked at the moment of use: a sheet's
+    /// window is key while it is shown.
+    private func perform(_ action: (CastWorkspaceCommandActions) -> Void) {
+        guard let actions = self.idle,
+              NSApp.modalWindow == nil,
+              NSApp.keyWindow.map({ $0.sheetParent == nil && $0.attachedSheet == nil }) ?? true
+        else { NSSound.beep(); return }
+        action(actions)
+    }
+
     var body: some Commands {
         // Replaces File › New Window: ⌘N means a new chat here, as in Messages or Mail.
         CommandGroup(replacing: .newItem) {
-            Button("New Chat") { self.idle?.newChat() }
+            Button("New Chat") { self.perform { $0.newChat() } }
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(self.idle == nil)
         }
@@ -723,19 +768,19 @@ struct CastWorkspaceCommands: Commands {
                 .disabled(self.actions == nil)
         }
         CommandMenu("Chats") {
-            Button("Search…") { self.idle?.search() }
+            Button("Search…") { self.perform { $0.search() } }
                 .keyboardShortcut("k", modifiers: .command)
                 .disabled(self.idle == nil)
-            Button("Needs You") { self.idle?.needsYou() }
+            Button("Needs You") { self.perform { $0.needsYou() } }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(self.idle == nil)
-            Button("Results") { self.idle?.results() }
+            Button("Results") { self.perform { $0.results() } }
                 .disabled(self.idle == nil)
             if let pinned = self.idle?.pinned, !pinned.isEmpty {
                 Divider()
                 ForEach(Array(pinned.enumerated()), id: \.element.key) { index, chat in
                     if let key = PinnedShortcut.keyEquivalent(forIndex: index) {
-                        Button(chat.title) { self.idle?.selectPinned(chat.key) }
+                        Button(chat.title) { self.perform { $0.selectPinned(chat.key) } }
                             .keyboardShortcut(key, modifiers: .command)
                     }
                 }

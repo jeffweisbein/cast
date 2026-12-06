@@ -60,7 +60,7 @@ struct CastApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: CastWindowID.workspace) {
             #if os(macOS) && DEBUG
             if self.offlineStressConfiguration.isEnabled, let store = self.offlineStressStore {
                 OfflineLayoutStressView(
@@ -87,6 +87,9 @@ struct CastApp: App {
             CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
             // ⌘N, ⌘K, ⇧⌘A, ⌘\ and ⌘1…⌘9 act on the focused workspace window.
             CastWorkspaceCommands()
+            // ⌘N is New Chat, so a second window moves to ⇧⌘N. It also reopens Cast after
+            // the last window is closed, when every workspace command is unavailable.
+            CommandGroup(after: .newItem) { NewWindowButton() }
             CommandMenu("Diagnostics") {
                 Button("Reveal Hang Diagnostics in Finder") {
                     let fileURL = MainThreadWatchdog.fileURL
@@ -180,3 +183,22 @@ struct CastApp: App {
     }
     #endif
 }
+
+#if os(macOS)
+enum CastWindowID {
+    static let workspace = "workspace"
+}
+
+private struct NewWindowButton: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("New Window") { self.openWindow(id: CastWindowID.workspace) }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+    }
+}
+#else
+enum CastWindowID {
+    static let workspace = "workspace"
+}
+#endif

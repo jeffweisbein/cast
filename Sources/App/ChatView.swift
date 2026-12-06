@@ -1080,7 +1080,15 @@ struct ChatView: View {
                         // Typing straight after ⌘F must search, never land in the draft.
                         .focused(self.$findFieldFocused)
                         #if os(macOS)
-                        .onExitCommand { self.showingFind = false }
+                        .onExitCommand {
+                            self.showingFind = false
+                            // Hand the keyboard back to the composer instead of leaving no
+                            // first responder behind.
+                            Task { @MainActor in
+                                await Task.yield()
+                                NotificationCenter.default.post(name: .castRestoreComposerFocus, object: nil)
+                            }
+                        }
                         #endif
                         .onChange(of: findQuery) { _, _ in findIndex = -1; refreshFindMatches() }
                     Text(findQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 ? "2+ characters" : findMatches.isEmpty ? "No matches" : findIndex < 0 ? "\(findMatches.count) matches" : "\(min(findIndex + 1, findMatches.count))/\(findMatches.count)\(findMatches.count == 200 ? "+" : "")")
@@ -2110,7 +2118,10 @@ struct Composer: View, Equatable {
                 onCommit: { self.sendDraft() },
                 onMeasuredHeightChange: { self.measuredTextHeight = $0 },
                 onFocusChange: { focused in
-                    if self.editorFocused != focused { self.editorFocused = focused }
+                    // First-responder changes can happen inside a SwiftUI update pass.
+                    DispatchQueue.main.async {
+                        if self.editorFocused != focused { self.editorFocused = focused }
+                    }
                 })
             .onAppear { self.installDiagnosticDraftIfRequested() }
             .onPasteCommand(of: [.image, .fileURL]) { _ in

@@ -51,7 +51,6 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     @State private var iconSource: ChatIconSource?
     #if os(macOS)
     /// The row under the pointer; its "…" button shows only then (or when selected).
-    @State private var hoveredRowKey: String?
     #endif
     @State private var managing = false
     @State private var renaming: SessionRow?
@@ -306,7 +305,17 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         }
     }
 
-    private func chatRow(_ row: SessionRow, state: ChatWorkState?) -> some View {
+    @ViewBuilder private func chatRow(_ row: SessionRow, state: ChatWorkState?) -> some View {
+        #if os(macOS)
+        // Hover lives in each row: list-level hover state re-evaluated the whole sidebar,
+        // work states included, every time the pointer crossed a row boundary.
+        RowHoverReveal { hovering in self.chatRowContent(row, state: state, hovering: hovering) }
+        #else
+        self.chatRowContent(row, state: state, hovering: false)
+        #endif
+    }
+
+    private func chatRowContent(_ row: SessionRow, state: ChatWorkState?, hovering: Bool) -> some View {
         HStack(spacing: 4) {
             Button { store.selectFromSidebar(row.key) } label: {
                 PersonalChatRowLabel(
@@ -322,7 +331,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                 // Hover/selection only on the Mac; the menu itself stays in place (and in the
                 // accessibility tree), only its glyph fades, so the row never shifts.
                 Image(systemName: "ellipsis").foregroundColor(colorScheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.6))
-                    .opacity(showsActionsButton(row) ? 1 : 0)
+                    .opacity(hovering || isSelected(row) ? 1 : 0)
                     .frame(width: 28, height: 28).contentShape(Rectangle())
                 #else
                 Image(systemName: "ellipsis").foregroundColor(colorScheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.6)).frame(width: 44, height: 44).contentShape(Rectangle())
@@ -341,22 +350,12 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
         .accessibilityAddTraits(isSelected(row) ? .isSelected : [])
         .contextMenu { actions(row) }
-        #if os(macOS)
-        .onHover { hovering in
-            if hovering { hoveredRowKey = row.key } else if hoveredRowKey == row.key { hoveredRowKey = nil }
-        }
-        #endif
         #if os(iOS)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("Archive", systemImage: "archivebox") { store.cleanupPersonalChat(row.key, archive: true) }.tint(.orange)
         }
         #endif
     }
-    #if os(macOS)
-    private func showsActionsButton(_ row: SessionRow) -> Bool {
-        hoveredRowKey == row.key || isSelected(row)
-    }
-    #endif
     private func isSelected(_ row: SessionRow) -> Bool {
         store.isSideChatPresented ? store.sideChat?.sessionKey == row.key : store.selectedSessionKey == row.key
     }
@@ -695,6 +694,19 @@ private extension View {
         self.listRowInsets(EdgeInsets())
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
+    }
+}
+#endif
+
+#if os(macOS)
+/// Tracks the pointer for one row only, so hovering redraws that row and nothing else.
+private struct RowHoverReveal<Content: View>: View {
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovering = false
+
+    var body: some View {
+        self.content(self.hovering)
+            .onHover { inside in if self.hovering != inside { self.hovering = inside } }
     }
 }
 #endif
