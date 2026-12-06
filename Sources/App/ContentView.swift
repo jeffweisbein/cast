@@ -770,7 +770,8 @@ struct WorkspaceRail: View {
     @ScaledMetric(relativeTo: .body) private var scaledWidth: CGFloat = 60
     @State private var showingNewChat = false
 
-    @State private var dragSource: (key: String, token: String)?
+    @GestureState private var movingPin: (key: String, offset: CGFloat)?
+    @State private var pinFrames: [String: CGRect] = [:]
 
     static func monogram(for title: String) -> String {
         let words = title.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
@@ -812,25 +813,34 @@ struct WorkspaceRail: View {
                     Divider().frame(width: 28).padding(.vertical, 6)
                     ForEach(pinned) { row in
                         self.pinnedButton(row)
-                            .onDrag {
-                                let token = UUID().uuidString
-                                dragSource = (row.key, token)
-                                return NSItemProvider(object: token as NSString)
+                            .background {
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: RailPinFrames.self, value: [row.key: proxy.frame(in: .named("pin-rail"))])
+                                }
                             }
-                            .dropDestination(for: String.self) { tokens, _ in
-                                guard let source = dragSource, tokens == [source.token] else { return false }
-                                dragSource = nil
-                                guard let from = pinned.firstIndex(where: { $0.key == source.key }),
-                                      let to = pinned.firstIndex(where: { $0.key == row.key }), from != to else { return false }
-                                withAnimation { store.movePinnedChat(source.key, by: to - from) }
-                                return true
-                            }
+                            .offset(y: movingPin?.key == row.key ? movingPin?.offset ?? 0 : 0)
+                            .zIndex(movingPin?.key == row.key ? 1 : 0)
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 10, coordinateSpace: .named("pin-rail"))
+                                    .updating($movingPin) { value, state, _ in state = (row.key, value.translation.height) }
+                                    .onEnded { value in
+                                        guard let from = pinned.firstIndex(where: { $0.key == row.key }),
+                                              let target = pinned.enumerated().filter({ $0.offset != from }).min(by: {
+                                                  abs((pinFrames[$0.element.key]?.midY ?? .infinity) - value.location.y) <
+                                                  abs((pinFrames[$1.element.key]?.midY ?? .infinity) - value.location.y)
+                                              }), let frame = pinFrames[target.element.key],
+                                              abs(value.location.y - frame.midY) <= frame.height / 2 + 2 else { return }
+                                        let to = target.offset
+                                        withAnimation { store.movePinnedChat(row.key, by: to - from) }
+                                    })
                     }
                 }
             }
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
         }
+        .coordinateSpace(name: "pin-rail")
+        .onPreferenceChange(RailPinFrames.self) { pinFrames = $0 }
         .frame(width: min(max(self.scaledWidth, 60), 84))
         .background(.bar)
         .overlay(alignment: .trailing) { Divider() }
@@ -863,6 +873,13 @@ struct WorkspaceRail: View {
         return RailChatButton(workspace: store.profile.id, row: row, title: title, selected: selected, unread: unread) {
             self.store.selectFromSidebar(row.key)
         }
+    }
+}
+
+private struct RailPinFrames: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newer in newer })
     }
 }
 

@@ -201,7 +201,7 @@ final class IOSPolishUITests: XCTestCase {
         let cast = rail.buttons["Cast"]
         let runpr = rail.buttons["RunPR"]
         XCTAssertLessThan(cast.frame.midY, runpr.frame.midY)
-        cast.press(forDuration: 0.7, thenDragTo: runpr)
+        cast.press(forDuration: 0.1, thenDragTo: runpr)
         let reordered = NSPredicate { _, _ in cast.frame.midY > runpr.frame.midY }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: reordered, object: app)], timeout: 5), .completed)
         cast.press(forDuration: 1)
