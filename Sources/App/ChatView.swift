@@ -32,6 +32,66 @@ enum TranscriptLayoutStrategy: String, CaseIterable {
     var usesWindowedTranscript: Bool { true }
 }
 
+#if DEBUG
+/// Test instrumentation: counts `ChatView` body evaluations so render-isolation
+/// regressions are measured directly. Absent from release builds.
+enum ChatViewRenderProbe {
+    static var bodyEvaluated: (() -> Void)?
+}
+#endif
+
+/// Reference storage for `ChatView`'s scroll position; see `scrollPositionStore`.
+final class TranscriptScrollPositionStore {
+    var position = ScrollPosition()
+}
+
+/// Observes everything that can move the live tail — persisted rows and the in-flight
+/// stream — in its own invisible view, so a streamed token invalidates this view instead
+/// of the transcript that contains it.
+struct TranscriptTailFollower: View {
+    struct Change: Equatable {
+        let sessionKey: String?
+        let revision: Int
+        let text: String
+        let reasoning: String
+        let active: Bool
+        /// Set when only the stream moved since the previous change: no row was added,
+        /// replaced or removed and the conversation is the same.
+        var isStreamOnly = false
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.sessionKey == rhs.sessionKey && lhs.revision == rhs.revision && lhs.text == rhs.text
+                && lhs.reasoning == rhs.reasoning && lhs.active == rhs.active
+        }
+    }
+
+    let store: ChatStore
+    let onChange: (Change) async -> Void
+    @State private var previous: Change?
+
+    private var current: Change {
+        Change(
+            sessionKey: self.store.selectedSessionKey, revision: self.store.transcriptRevision,
+            text: self.store.streamingText, reasoning: self.store.streamingReasoningText,
+            active: self.store.isAgentTurnActive)
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .task(id: self.current) {
+                var change = self.current
+                if let previous = self.previous {
+                    change.isStreamOnly = previous.sessionKey == change.sessionKey
+                        && previous.revision == change.revision
+                }
+                self.previous = change
+                await self.onChange(change)
+            }
+    }
+}
+
 /// When an eager transcript may spend main-thread time growing its window.
 @MainActor
 enum TranscriptGrowthPacing {
@@ -96,7 +156,13 @@ struct ChatView: View {
     @State private var findIndex = -1
     @State private var navigationJumpVersion = 0
     @State private var navigationNotice: String?
-    @State private var scrollPosition = ScrollPosition()
+    /// The transcript's scroll position, held by reference rather than as view state.
+    /// SwiftUI writes the live position back through the binding whenever content moves
+    /// under the bottom anchor — once per streamed token — and as `@State` each write-back
+    /// re-evaluated every transcript row. Deliberate moves go through `requestScroll`.
+    @State private var scrollPositionStore = TranscriptScrollPositionStore()
+    /// Bumped by every deliberate move so the body re-reads the stored position.
+    @State private var scrollRequest = 0
     /// Tail the reader was on when they stopped following, so the "Latest" pill can say how
     /// much has landed since. Only reliable now that message identifiers are stable.
     @State private var followAnchorID: String?
@@ -220,9 +286,9 @@ struct ChatView: View {
         self.needsForegroundReanchor = false
         CastLifecycleDiagnostics.scrollRequested(deferred: false)
         if animated {
-            withAnimation(.easeOut(duration: 0.15)) { self.scrollPosition.scrollTo(edge: .bottom) }
+            withAnimation(.easeOut(duration: 0.15)) { self.requestScroll { $0.scrollTo(edge: .bottom) } }
         } else {
-            self.scrollPosition.scrollTo(edge: .bottom)
+            self.requestScroll { $0.scrollTo(edge: .bottom) }
         }
     }
 
@@ -274,7 +340,7 @@ struct ChatView: View {
                 self.readingWindowStartID = self.visibleItems.first?.id
                 Task { @MainActor in
                     await Task.yield()
-                    if let anchor { self.scrollPosition.scrollTo(id: anchor, anchor: .top) }
+                    if let anchor { self.requestScroll { $0.scrollTo(id: anchor, anchor: .top) } }
                 }
             } label: {
                 Label(
@@ -309,6 +375,9 @@ struct ChatView: View {
         ForEach(store.questionInbox.sorted.filter { $0.request.belongs(to: store.selectedSessionKey) }) { entry in
             QuestionCardView(store: store, requestID: entry.id)
         }
+    }
+
+    private var liveTail: some View {
         LiveTranscriptTail(store: self.store, showAgentWork: self.showAgentWork, allowsSending: self.allowsSending)
             .id("streaming")
     }
@@ -318,10 +387,19 @@ struct ChatView: View {
         if self.layoutStrategy.usesLazyTranscript {
             LazyVStack(alignment: .leading, spacing: 20) {
                 self.transcriptRows
+                self.liveTail
             }
+            .scrollTargetLayout()
         } else {
+            // The live reply grows on every token. Inside the rows' own eager stack that
+            // growth re-placed every row; as a sibling of that stack it leaves their layout
+            // untouched, so a streaming reply costs the same in a long chat as a short one.
             VStack(alignment: .leading, spacing: 20) {
-                self.transcriptRows
+                VStack(alignment: .leading, spacing: 20) {
+                    self.transcriptRows
+                }
+                .scrollTargetLayout()
+                self.liveTail
             }
         }
     }
@@ -329,7 +407,6 @@ struct ChatView: View {
     private var transcriptScrollBody: some View {
         ScrollView {
             self.transcriptStack
-            .scrollTargetLayout()
             #if os(macOS)
             .background(TranscriptTailAnchor {
                 self.followState.followsLatest && self.focusedSearchItemID == nil
@@ -341,7 +418,7 @@ struct ChatView: View {
             .frame(maxWidth: .infinity)
         }
         .accessibilityIdentifier("chat-transcript")
-        .scrollPosition(self.$scrollPosition)
+        .scrollPosition(self.scrollPositionBinding)
         .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.1) { ids in
             let visible = Set(ids)
             let first = visibleItems.first(where: { visible.contains($0.id) })?.id
@@ -427,20 +504,45 @@ struct ChatView: View {
         }
     }
 
-    // Persisted rows can be replaced without growing content height, and streaming lives
-    // outside transcriptRevision. Observe both, not just ScrollView size changes.
-    private struct TailUpdate: Equatable {
-        let sessionKey: String?
-        let revision: Int
-        let text: String
-        let reasoning: String
-        let active: Bool
+    private var scrollPositionBinding: Binding<ScrollPosition> {
+        // Read here so a deliberate move re-evaluates the body; write-backs from the scroll
+        // view land in the store silently.
+        _ = self.scrollRequest
+        let store = self.scrollPositionStore
+        return Binding(get: { store.position }, set: { store.position = $0 })
     }
 
-    private var tailUpdate: TailUpdate {
-        TailUpdate(sessionKey: store.selectedSessionKey, revision: store.transcriptRevision,
-                   text: store.streamingText, reasoning: store.streamingReasoningText,
-                   active: store.isAgentTurnActive)
+    private func requestScroll(_ move: (inout ScrollPosition) -> Void) {
+        move(&self.scrollPositionStore.position)
+        self.scrollRequest &+= 1
+    }
+
+    /// Follows the live tail after the transcript or the stream changes. The streaming
+    /// fields are observed by `TranscriptTailFollower`, never by this body: reading them
+    /// here re-evaluated every transcript row — an eager stack on macOS — once per streamed
+    /// token, and that main-thread work is what queued the reader's keystrokes behind it.
+    private func followTail(_ change: TranscriptTailFollower.Change) async {
+        guard self.followState.followsLatest, self.focusedSearchItemID == nil else { return }
+        // Let the new rows enter layout first. Recheck intent afterwards: a wheel
+        // gesture or search during this yield must cancel the automatic movement.
+        await Task.yield()
+        guard !Task.isCancelled,
+              self.store.selectedSessionKey == change.sessionKey,
+              self.followState.followsLatest,
+              self.focusedSearchItemID == nil else { return }
+        // A token only grows the live tail, which the size-change anchor already holds at
+        // the bottom. Requesting a scroll anyway writes view state, and that write
+        // re-evaluates the whole transcript for no visible change.
+        #if os(macOS)
+        // `TranscriptTailAnchor` also re-pins the document's bottom on every frame change,
+        // so the stream needs no request at all. Geometry can report a token's growth a
+        // frame before that re-pin lands, which is why `atBottom` is not consulted here.
+        if change.isStreamOnly { return }
+        #else
+        if change.isStreamOnly, self.atBottom { return }
+        #endif
+        if self.reanchorAttempts != 0 { self.reanchorAttempts = 0 }
+        self.scrollToBottom(animated: false)
     }
 
     /// Everything that decides whether the first-paint window may keep growing. The task
@@ -505,18 +607,10 @@ struct ChatView: View {
         .task(id: self.windowGrowthTrigger) {
             await self.stagedWindowGrowth(self.windowGrowthTrigger)
         }
-        .task(id: self.tailUpdate) {
-            let sessionKey = self.store.selectedSessionKey
-            guard self.followState.followsLatest, self.focusedSearchItemID == nil else { return }
-            // Let the new rows enter layout first. Recheck intent afterwards: a wheel
-            // gesture or search during this yield must cancel the automatic movement.
-            await Task.yield()
-            guard !Task.isCancelled,
-                  self.store.selectedSessionKey == sessionKey,
-                  self.followState.followsLatest,
-                  self.focusedSearchItemID == nil else { return }
-            self.reanchorAttempts = 0
-            self.scrollToBottom(animated: false)
+        .background {
+            TranscriptTailFollower(store: self.store) { change in
+                await self.followTail(change)
+            }
         }
     }
 
@@ -693,7 +787,10 @@ struct ChatView: View {
     }
 
     var body: some View {
-        self.transcriptAndComposer
+        #if DEBUG
+        ChatViewRenderProbe.bodyEvaluated?()
+        #endif
+        return self.transcriptAndComposer
         .toolbar {
             #if os(iOS)
             ToolbarItem(placement: .topBarTrailing) {
@@ -902,7 +999,12 @@ struct ChatView: View {
         Task { @MainActor in
             await Task.yield()
             guard session == store.selectedSessionKey, version == navigationJumpVersion else { return }
-            scrollPosition.scrollTo(id: id, anchor: .top)
+            // The live tail is outside the eager stack's scroll targets; its place is the end.
+            if id == "streaming" {
+                requestScroll { $0.scrollTo(edge: .bottom) }
+            } else {
+                requestScroll { $0.scrollTo(id: id, anchor: .top) }
+            }
         }
     }
     private func find(_ offset: Int) {

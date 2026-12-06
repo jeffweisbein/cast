@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		01EC5B1A43F2CE7610C834E0 /* StreamingRenderIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 770822BDB60B56AD23346A78 /* StreamingRenderIsolationTests.swift */; };
 		01FC6016DF88536C95CDA2D7 /* SideChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A719116EEDA70876D12AE052 /* SideChatView.swift */; };
 		032819C21DDD8A1EDEA76476 /* ProgressCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5070707726FDBE2401A8CDEA /* ProgressCardView.swift */; };
 		05145D76BDCEDF804F078727 /* ComposerAttachmentTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF916BD15670FF2A7CAE087C /* ComposerAttachmentTray.swift */; };
@@ -441,6 +442,7 @@
 		70EA302B974948F01D73B531 /* CronRuns.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CronRuns.swift; sourceTree = "<group>"; };
 		7187AB2ED45E44812BBB16EA /* CastApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastApp.swift; sourceTree = "<group>"; };
 		735FA9B3D69F23AA23EB2550 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		770822BDB60B56AD23346A78 /* StreamingRenderIsolationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingRenderIsolationTests.swift; sourceTree = "<group>"; };
 		78A2627EF927F5F27CAA2243 /* TaskDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskDetailView.swift; sourceTree = "<group>"; };
 		7A0E25291A094DFA495B3144 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		7A757A084ED139ADAABBD0EA /* NetworkImage-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "NetworkImage-LICENSE.txt"; sourceTree = "<group>"; };
@@ -773,6 +775,7 @@
 				00B39D5511DB828AB1157A12 /* SidebarVisualProofTests.swift */,
 				582C63AFFE495423A38EE4A7 /* SideChatBaselineRegressionTests.swift */,
 				D8CA6E731F808056D3E81392 /* SideChatRecoveryTests.swift */,
+				770822BDB60B56AD23346A78 /* StreamingRenderIsolationTests.swift */,
 				A5316CA2637845AF01F85F04 /* TaskCompletionNotificationTests.swift */,
 				EB0209D768DFB43083985CEE /* TranscriptBuilderTests.swift */,
 				663FB546B3979653CF02CEFB /* TranscriptCacheWriteTests.swift */,
@@ -1117,6 +1120,7 @@
 				1C5A25757F3BF315E08D6F71 /* SideChatRecoveryTests.swift in Sources */,
 				9F52EBE56317739230E32DDB /* SidebarGrouperTests.swift in Sources */,
 				781A65640079DDC28985AB31 /* SidebarVisualProofTests.swift in Sources */,
+				01EC5B1A43F2CE7610C834E0 /* StreamingRenderIsolationTests.swift in Sources */,
 				B72907340F85F10A6A197A91 /* TaskCompletionNotificationTests.swift in Sources */,
 				98D40EEDB71CF9BEB0FDFA60 /* TranscriptBuilderTests.swift in Sources */,
 				3A12DA8FD0EACF73222FDF5C /* TranscriptCacheWriteTests.swift in Sources */,

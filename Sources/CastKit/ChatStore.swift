@@ -3151,11 +3151,16 @@ public final class ChatStore {
         guard self.selectedSessionKey == key else { return }
         let payload = page.payload
         self.acknowledgeOutbox(page.messages, sessionKey: key)
-        self.messages = Self.reconciledHistory(
+        let reconciled = Self.reconciledHistory(
             page.messages,
             current: self.messages,
             pendingEchoes: &self.pendingEchoes,
             position: position)
+        // Most refreshes (every finished reply, every watchdog reconcile) confirm what is
+        // already on screen. Any `messages` write discards the incremental builder and
+        // re-renders the whole transcript — seconds of main-thread time in a very long
+        // conversation — so publish only a transcript that actually changed.
+        if reconciled != self.messages { self.messages = reconciled }
         if position == .latest {
             let runIds = payload.sessionInfo?.activeRunIds ?? []
             self.turnActivity.applyHistory(
@@ -4310,13 +4315,17 @@ public final class ChatStore {
                 data: payload.data)
         } else if payload.stream == "tool" {
             let name = payload.data?["name"]?.stringValue
-            self.activeToolName = phase == "start" ? name : nil
+            let toolName = phase == "start" ? name : nil
+            if self.activeToolName != toolName { self.activeToolName = toolName }
         }
-        self.activeWorkItems = AgentWorkProjector.reducing(
+        // Observation publishes every assignment, equal or not; most stream events leave the
+        // work list unchanged, so only a real change may invalidate the views that read it.
+        let workItems = AgentWorkProjector.reducing(
             self.activeWorkItems,
             runId: runId,
             stream: payload.stream,
             data: payload.data)
+        if workItems != self.activeWorkItems { self.activeWorkItems = workItems }
     }
 
     nonisolated static func mergedStreamText(current: String, data: AnyCodable?) -> String {
@@ -4328,8 +4337,11 @@ public final class ChatStore {
         return current
     }
 
+    /// Called for every agent and chat event. Transcript rows and the toolbar read this flag,
+    /// so re-assigning an unchanged value would invalidate them once per streamed token.
     private func updateAgentTurnActivity() {
-        self.isAgentTurnActive = self.turnActivity.isActive
+        let isActive = self.turnActivity.isActive
+        if self.isAgentTurnActive != isActive { self.isAgentTurnActive = isActive }
     }
 
     private func handleSessionMessage(_ event: EventFrame) {
