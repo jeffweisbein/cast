@@ -304,7 +304,14 @@ final class IOSComposerStructureTests: XCTestCase {
 
     func testComposerHasOneAddEntryAndOnlySupportedSources() throws {
         let chat = try self.source("Sources/App/ChatView.swift")
-        XCTAssertEqual(chat.components(separatedBy: "accessibilityIdentifier(\"composer-add-menu\")").count, 2)
+        // One add entry per platform: the iOS `addMenu` and the Mac `macAddMenu`.
+        XCTAssertEqual(chat.components(separatedBy: "accessibilityIdentifier(\"composer-add-menu\")").count, 3)
+        let mac = try XCTUnwrap(chat.range(of: "private var macAddMenu: some View"))
+        let macEnd = try XCTUnwrap(chat[mac.upperBound...].range(of: "accessibilityIdentifier(\"composer-add-menu\")"))
+        let macMenu = String(chat[mac.upperBound ..< macEnd.lowerBound])
+        for supported in ["Files…", "Paste Image", "Attach a Window…", "Deliver Replies Externally"] {
+            XCTAssertTrue(macMenu.contains(supported), supported)
+        }
         let start = try XCTUnwrap(chat.range(of: "private var addMenu: some View"))
         let end = try XCTUnwrap(chat[start.upperBound...].range(of: "accessibilityIdentifier(\"composer-add-menu\")"))
         let menu = String(chat[start.upperBound ..< end.lowerBound])

@@ -48,7 +48,10 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     }
 
     @State private var iconPhotoKey: String?
-    @State private var choosingIconPhoto = false
+    @State private var iconSource: ChatIconSource?
+    #if os(macOS)
+    @State private var pinHitTargets = MacPinHitTargets()
+    #endif
     @State private var managing = false
     @State private var renaming: SessionRow?
     @State private var renameText = ""
@@ -97,9 +100,13 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
             store.dismissChatCleanup()
         }
-        .modifier(ChatPhotoPicker(iconKey: iconPhotoKey, isPresented: $choosingIconPhoto))
+        .modifier(ChatIconPicker(iconKey: iconPhotoKey, source: $iconSource))
         .sheet(isPresented: $managing) { ManagePersonalChatsView(store: store) }
+        #if os(iOS)
+        // The Mac presents New chat from the window (WorkspaceContentView) so it also opens
+        // while the sidebar is collapsed to the rail.
         .sheet(isPresented: $store.newPersonalChatPresented) { NewPersonalChatView(store: store) }
+        #endif
         .alert("Rename chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Chat name", text: $renameText)
             Button("Cancel", role: .cancel) { renaming = nil }
@@ -224,7 +231,10 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         }
         .buttonStyle(.plain).help("New chat")
         .accessibilityLabel("New chat").accessibilityIdentifier("personal-new-chat")
+        #if os(iOS)
+        // The Mac binds ⌘N once, in the File menu (CastWorkspaceCommands).
         .keyboardShortcut("n", modifiers: .command)
+        #endif
     }
 
     @ViewBuilder private func chatRows(compact: Bool, states: [String: ChatWorkState]) -> some View {
@@ -238,12 +248,27 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         } else {
             if !pinned.isEmpty {
                 Section("Pinned") {
+                    #if os(macOS)
+                    ForEach(pinned) { row in
+                        let content = chatRow(row, state: states[SessionKeyMatcher.canonical(row.key)])
+                        if query.isEmpty && workFilter == .all {
+                            content.modifier(MacPinnedRowDrag(key: row.key, targets: pinHitTargets) { target in
+                                guard let from = pinned.firstIndex(where: { $0.key == row.key }),
+                                      let to = pinned.firstIndex(where: { $0.key == target }) else { return }
+                                withAnimation { store.movePinnedChat(row.key, by: to - from) }
+                            })
+                        } else {
+                            content
+                        }
+                    }
+                    #else
                     ForEach(pinned) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) }
                         .onMove(perform: query.isEmpty && workFilter == .all ? { offsets, destination in
                             guard offsets.count == 1, let from = offsets.first else { return }
                             let to = destination > from ? destination - 1 : destination
                             store.movePinnedChat(pinned[from].key, by: to - from)
                         } : nil)
+                    #endif
                 }
             }
             if !other.isEmpty {
@@ -295,19 +320,38 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         }
     }
 
-    private func chatRow(_ row: SessionRow, state: ChatWorkState?) -> some View {
-        HStack(spacing: 4) {
+    @ViewBuilder private func chatRow(_ row: SessionRow, state: ChatWorkState?) -> some View {
+        #if os(macOS)
+        // Hover lives in each row: list-level hover state re-evaluated the whole sidebar,
+        // work states included, every time the pointer crossed a row boundary.
+        RowHoverReveal { hovering in self.chatRowContent(row, state: state, hovering: hovering) }
+        #else
+        self.chatRowContent(row, state: state, hovering: false)
+        #endif
+    }
+
+    private func chatRowContent(_ row: SessionRow, state: ChatWorkState?, hovering: Bool) -> some View {
+        let latest = store.sidebarMessage(for: row)
+        return HStack(spacing: 4) {
             Button { store.selectFromSidebar(row.key) } label: {
                 PersonalChatRowLabel(
                     title: store.chatTitle(row),
-                    preview: SidebarGrouper.cleanPreview(row.lastMessagePreview),
-                    updated: row.updatedDate,
+                    preview: latest.text,
+                    updated: latest.date,
                     unread: store.unreadCount(for: row.key) > 0 || row.isUnread,
                     state: state,
                     artwork: ChatListArtwork(workspace: store.profile.id, row: row, title: store.chatTitle(row)))
             }.buttonStyle(.plain).accessibilityIdentifier("personal-chat-" + row.key)
             Menu { actions(row) } label: {
+                #if os(macOS)
+                // Hover/selection only on the Mac; the menu itself stays in place (and in the
+                // accessibility tree), only its glyph fades, so the row never shifts.
+                Image(systemName: "ellipsis").foregroundColor(colorScheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.6))
+                    .opacity(hovering || isSelected(row) ? 1 : 0)
+                    .frame(width: 28, height: 28).contentShape(Rectangle())
+                #else
                 Image(systemName: "ellipsis").foregroundColor(colorScheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.6)).frame(width: 44, height: 44).contentShape(Rectangle())
+                #endif
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 #if os(macOS)
                 // AppKit's borderless menu ignores the SwiftUI label tint in a dark sidebar.
@@ -340,9 +384,13 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
             Button("Move down", systemImage: "arrow.down") { store.movePinnedChat(row.key, by: 1) }
                 .disabled(workFilter != .all)
         }
-        Button("Choose icon from Photos…", systemImage: "photo.on.rectangle") {
-            iconPhotoKey = ChatArtwork.key(workspace: store.profile.id, session: row.key)
-            choosingIconPhoto = true
+        // Same icon choices as a rail pin (Files, Photos, automatic), from one shared helper.
+        let iconKey = ChatArtwork.key(workspace: store.profile.id, session: row.key)
+        Menu("Chat icon", systemImage: "photo.on.rectangle") {
+            ChatIconMenuItems(iconKey: iconKey) { source in
+                iconPhotoKey = iconKey
+                iconSource = source
+            }
         }
         Button("Rename", systemImage: "pencil") { renameText = store.chatTitle(row); renaming = row }
         Button(store.isSessionMuted(row.key) ? "Unmute" : "Mute", systemImage: "bell.slash") { store.setSessionMuted(!store.isSessionMuted(row.key), sessionKey: row.key) }
@@ -351,6 +399,36 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         Button("Hide", systemImage: "eye.slash") { store.cleanupPersonalChat(row.key, archive: false) }
     }
 }
+
+#if os(macOS)
+/// Native list rows have separate hosting views. Keep their unshifted hit targets
+/// without publishing scroll geometry or pointer movement to the entire sidebar.
+private final class MacPinHitTargets {
+    var frames: [String: CGRect] = [:]
+}
+
+private struct MacPinnedRowDrag: ViewModifier {
+    let key: String
+    let targets: MacPinHitTargets
+    let move: (String) -> Void
+    @GestureState private var offset: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .offset(y: offset)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                targets.frames[key] = frame
+            }
+            .onDisappear { targets.frames.removeValue(forKey: key) }
+            .simultaneousGesture(DragGesture(minimumDistance: 5, coordinateSpace: .global)
+                .updating($offset) { drag, state, _ in state = drag.translation.height }
+                .onEnded { drag in
+                    if let target = targets.frames.first(where: { $0.value.insetBy(dx: 0, dy: -2).contains(drag.location) }),
+                       target.key != key { move(target.key) }
+                })
+    }
+}
+#endif
 
 struct ManagePersonalChatsView: View {
     let store: ChatStore
@@ -662,6 +740,19 @@ private extension View {
         self.listRowInsets(EdgeInsets())
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
+    }
+}
+#endif
+
+#if os(macOS)
+/// Tracks the pointer for one row only, so hovering redraws that row and nothing else.
+private struct RowHoverReveal<Content: View>: View {
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovering = false
+
+    var body: some View {
+        self.content(self.hovering)
+            .onHover { inside in if self.hovering != inside { self.hovering = inside } }
     }
 }
 #endif

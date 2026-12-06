@@ -50,6 +50,22 @@ final class LiveHistoryReconcileTests: XCTestCase {
         XCTAssertEqual(texts.count, Set(texts).count, "duplicate assistant texts after history reload: \(describe(reconciled))")
     }
 
+    /// `applyHistoryPage` skips publishing when a refresh reconciles to the transcript already
+    /// on screen, so a repeated page — the common case after every reply and watchdog poll —
+    /// must reconcile to an equal transcript rather than a rebuilt-but-different one.
+    func testRepeatedHistoryReloadReconcilesToTheSameTranscript() throws {
+        let page = try ChatStore.decodeHistoryPage(fixture("history-page.json"))
+        var echoes: [PendingEcho] = []
+        var current: [ChatMessage] = []
+        for message in try liveMessages() {
+            current = ChatStore.mergedMessages(current, incoming: message, pendingEchoes: &echoes)
+        }
+        let first = ChatStore.reconciledHistory(page.messages, current: current, pendingEchoes: &echoes, position: .latest)
+        let second = ChatStore.reconciledHistory(page.messages, current: first, pendingEchoes: &echoes, position: .latest)
+        XCTAssertEqual(second, first, "a repeated page changed the transcript: \(describe(second))")
+        XCTAssertEqual(first.count, page.messages.count)
+    }
+
     func testHistoryReloadThenLiveRows() throws {
         let page = try ChatStore.decodeHistoryPage(fixture("history-page.json"))
         var echoes: [PendingEcho] = []

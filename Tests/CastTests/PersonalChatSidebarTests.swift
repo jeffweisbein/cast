@@ -17,6 +17,46 @@ final class PersonalChatSidebarTests: XCTestCase {
     }
     func data(_ value: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: value) }
 
+    @MainActor func testSidebarUsesLiveMessageWithoutSelectionAndIgnoresStaleRefresh() throws {
+        let store = store()
+        let stale = try row(chatKey, ["lastMessagePreview": "Old update", "updatedAt": 1000])
+        store.installSessionSnapshotForTesting([stale])
+        store.keepPersonalChat(chatKey)
+        func message(_ role: String, _ text: String, at time: Double) throws {
+            let payload: [String: Any] = ["sessionKey": chatKey, "message": [
+                "role": role, "content": text, "timestamp": time] as [String: Any]]
+            store.handleEvent(try JSONDecoder().decode(EventFrame.self, from:
+                data(["event": "session.message", "payload": payload])))
+        }
+        try message("user", "New question", at: 2000)
+        XCTAssertEqual(store.sidebarMessage(for: stale).text, "New question")
+        try message("assistant", "New answer", at: 3000)
+        try message("toolResult", "Not preview text", at: 4000)
+        try message("assistant", "Earlier answer", at: 1500)
+        try message("assistant", "NO_REPLY", at: 5000)
+        store.installSessionSnapshotForTesting([stale])
+        let latest = store.sidebarMessage(for: try XCTUnwrap(store.personalChats.first))
+        XCTAssertEqual(latest.text, "New answer")
+        XCTAssertEqual(latest.date, Date(timeIntervalSince1970: 3))
+        let newer = try row(chatKey, ["lastMessagePreview": "From another device", "updatedAt": 6000])
+        store.installSessionSnapshotForTesting([newer])
+        try message("assistant", "New answer", at: 3000)
+        XCTAssertEqual(store.sidebarMessage(for: newer).text, "From another device")
+        let replacement = try row(chatKey, ["sessionId": "replacement", "lastMessagePreview": "Reset chat"])
+        XCTAssertEqual(store.sidebarMessage(for: replacement).text, "Reset chat")
+    }
+
+    @MainActor func testSidebarShowsAssistantStreamBeforeItsCommittedMessage() throws {
+        let store = store()
+        let stale = try row(chatKey, ["lastMessagePreview": "Old text"])
+        store.installSessionSnapshotForTesting([stale])
+        store.selectFromSidebar(chatKey)
+        let payload = ["sessionKey": chatKey, "state": "delta", "deltaText": "Live reply"]
+        store.handleEvent(try JSONDecoder().decode(EventFrame.self, from: data(["event": "chat", "payload": payload])))
+        XCTAssertEqual(store.sidebarMessage(for: stale).text, "Live reply")
+        XCTAssertNotEqual(store.sidebarMessage(for: try row("other")).text, "Live reply")
+    }
+
     func testLegacyPinsAndHidesDecodeWithoutLoss() throws {
         let prefs = try JSONDecoder().decode(SidebarPreferences.self, from: Data("{\"hiddenKeys\":[\"agent:main:hidden\"],\"pinnedKeys\":[\"agent:main:kept\"]}".utf8))
         XCTAssertTrue(prefs.chat("agent:main:hidden").hidden)

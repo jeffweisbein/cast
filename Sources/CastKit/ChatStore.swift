@@ -426,7 +426,28 @@ public final class ChatStore {
     /// `messages.count` untouched. Views cannot observe "the transcript changed" through the
     /// count alone, which is why a history refresh never re-anchored the scroll position.
     public private(set) var transcriptRevision = 0
-    public private(set) var streamingText: String = ""
+    public private(set) var streamingText: String = "" {
+        didSet { sampleStreamingSidebarMessage() }
+    }
+    @ObservationIgnored private var nextSidebarSample: ContinuousClock.Instant?
+    private var streamingSidebarMessage: (key: String, text: String, date: Date)?
+
+    private func sampleStreamingSidebarMessage() {
+        guard !streamingText.isEmpty, let selectedSessionKey else {
+            nextSidebarSample = nil
+            if streamingSidebarMessage != nil { streamingSidebarMessage = nil }
+            return
+        }
+        let now = ContinuousClock.now
+        guard nextSidebarSample.map({ now >= $0 }) ?? true else { return }
+        nextSidebarSample = now.advanced(by: .seconds(1))
+        guard let text = SidebarGrouper.cleanPreview(String(streamingText.prefix(180))),
+              text != "NO_REPLY", text != "Heartbeat OK" else { return }
+        let key = SessionKeyMatcher.canonical(selectedSessionKey)
+        if streamingSidebarMessage?.key != key || streamingSidebarMessage?.text != text {
+            streamingSidebarMessage = (key, text, Date())
+        }
+    }
     public private(set) var streamingReasoningText: String = ""
     public private(set) var activeToolName: String?
     public private(set) var activeWorkItems: [AgentWorkItem] = []
@@ -1222,6 +1243,60 @@ public final class ChatStore {
     private var chatSidebarSyncRunning = false
     private var chatSidebarSyncRequested = false
 
+    // List and unread-inventory responses can arrive after a newer transcript message.
+    // Keep the preview separate from membership, unread watermarks and pin ordering.
+    private struct SidebarMessage: Equatable {
+        let sessionID: String?
+        let previousListText: String?
+        let text: String
+        let timestamp: Double
+    }
+    private var sidebarMessages: [String: SidebarMessage] = [:]
+
+    func sidebarMessage(for row: SessionRow) -> (text: String?, date: Date?) {
+        let key = SessionKeyMatcher.canonical(row.key)
+        if let stream = streamingSidebarMessage, stream.key == key,
+           SessionKeyMatcher.matches(selectedSessionKey, key) {
+            return (stream.text, stream.date)
+        }
+        if let message = sidebarMessages[key],
+           message.sessionID == row.sessionId,
+           row.lastMessagePreview == nil || row.lastMessagePreview == message.previousListText
+                || (row.updatedAt ?? 0) <= message.timestamp {
+            return (message.text, Date(timeIntervalSince1970: message.timestamp / 1000))
+        }
+        return (SidebarGrouper.cleanPreview(row.lastMessagePreview), row.updatedDate)
+    }
+
+    @discardableResult
+    private func observeSidebarMessage(_ message: ChatMessage, sessionKey: String, fallbackTime: Double? = nil, latestHistory: Bool = false) -> Bool {
+        guard message.isUser || message.role == "assistant",
+              let timestamp = message.timestamp ?? fallbackTime, timestamp.isFinite else { return false }
+        let key = SessionKeyMatcher.canonical(sessionKey)
+        let row = operationSessions[sessionKey] ?? operationSessions[key] ?? sessions.first { SessionKeyMatcher.matches($0.key, key) }
+        let old = sidebarMessages[key]
+        if old?.sessionID == row?.sessionId, let old, old.timestamp > timestamp { return true }
+        let raw = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw != "NO_REPLY", raw != "HEARTBEAT_OK" else { return false }
+        let attachment = !message.mediaPaths.isEmpty || !message.localImageData.isEmpty
+            || message.blocks.contains { $0.attachment != nil || $0.normalizedType == "image" }
+        guard let text = SidebarGrouper.cleanPreview(String(raw.prefix(180))) ?? (attachment ? "Attachment" : nil)
+        else { return false }
+        if old?.sessionID == row?.sessionId, old?.text == text, old?.timestamp == timestamp { return true }
+        if !latestHistory, let indexedAt = row?.updatedAt, indexedAt > timestamp,
+           let indexed = row?.lastMessagePreview, indexed != old?.previousListText { return true }
+        let next = SidebarMessage(sessionID: row?.sessionId, previousListText: row?.lastMessagePreview,
+                                  text: text, timestamp: timestamp)
+        if next != old {
+            if old == nil, sidebarMessages.count >= 512,
+               let oldest = sidebarMessages.min(by: { $0.value.timestamp < $1.value.timestamp }) {
+                sidebarMessages.removeValue(forKey: oldest.key)
+            }
+            sidebarMessages[key] = next
+        }
+        return true
+    }
+
     public func chatTitle(_ row: SessionRow) -> String {
         if let title = sidebarPreferences.chat(row.key).title, !title.isEmpty { return title }
         if SessionKeyMatcher.matches(row.key, mainSessionKey ?? "agent:main:main") { return "General" }
@@ -1400,6 +1475,7 @@ public final class ChatStore {
                 throw GatewayTimeoutError(context: "Durable account unavailable")
             }
             guard sidebarPreferences.syncAccount == nil || sidebarPreferences.syncAccount == account else {
+                sidebarMessages.removeAll()
                 chatSidebarAccountMismatch = true
                 chatSidebarSyncRequested = false
                 chatSidebarSyncNotice = "This workspace is signed into a different account. Reconnect the original account or add a separate workspace; its saved chat list has not been overwritten."
@@ -1980,6 +2056,7 @@ public final class ChatStore {
             self.lastProjectCatalogRefresh = nil
             self.sessions = []
             self.operationSessions = [:]
+            self.sidebarMessages.removeAll()
             self.sideChat = nil
             for task in sendTasks.values { task.cancel() }
             attachmentDrafts.values.flatMap { $0 }.forEach { $0.removeOwnedFile() }; unselectedAttachments.forEach { $0.removeOwnedFile() }
@@ -3151,12 +3228,21 @@ public final class ChatStore {
         guard self.selectedSessionKey == key else { return }
         let payload = page.payload
         self.acknowledgeOutbox(page.messages, sessionKey: key)
-        self.messages = Self.reconciledHistory(
+        let reconciled = Self.reconciledHistory(
             page.messages,
             current: self.messages,
             pendingEchoes: &self.pendingEchoes,
             position: position)
+        // Most refreshes (every finished reply, every watchdog reconcile) confirm what is
+        // already on screen. Any `messages` write discards the incremental builder and
+        // re-renders the whole transcript — seconds of main-thread time in a very long
+        // conversation — so publish only a transcript that actually changed.
+        if reconciled != self.messages { self.messages = reconciled }
         if position == .latest {
+            // Only the bounded newest page, never the accumulated transcript or an older backfill.
+            for message in page.messages.reversed() {
+                if observeSidebarMessage(message, sessionKey: key, latestHistory: true) { break }
+            }
             let runIds = payload.sessionInfo?.activeRunIds ?? []
             self.turnActivity.applyHistory(
                 hasActiveRun: payload.sessionInfo?.hasActiveRun,
@@ -3253,6 +3339,7 @@ public final class ChatStore {
             localIdempotencyKey: idempotencyKey)
             .identifiedByContent()
         self.appendingToTranscript { self.messages.append(localEcho) }
+        self.observeSidebarMessage(localEcho, sessionKey: key)
         self.pendingEchoes.append(PendingEcho(id: localEcho.id, sentText: trimmed))
         self.turnActivity.beginLocal(
             runId: idempotencyKey,
@@ -4310,13 +4397,17 @@ public final class ChatStore {
                 data: payload.data)
         } else if payload.stream == "tool" {
             let name = payload.data?["name"]?.stringValue
-            self.activeToolName = phase == "start" ? name : nil
+            let toolName = phase == "start" ? name : nil
+            if self.activeToolName != toolName { self.activeToolName = toolName }
         }
-        self.activeWorkItems = AgentWorkProjector.reducing(
+        // Observation publishes every assignment, equal or not; most stream events leave the
+        // work list unchanged, so only a real change may invalidate the views that read it.
+        let workItems = AgentWorkProjector.reducing(
             self.activeWorkItems,
             runId: runId,
             stream: payload.stream,
             data: payload.data)
+        if workItems != self.activeWorkItems { self.activeWorkItems = workItems }
     }
 
     nonisolated static func mergedStreamText(current: String, data: AnyCodable?) -> String {
@@ -4328,8 +4419,11 @@ public final class ChatStore {
         return current
     }
 
+    /// Called for every agent and chat event. Transcript rows and the toolbar read this flag,
+    /// so re-assigning an unchanged value would invalidate them once per streamed token.
     private func updateAgentTurnActivity() {
-        self.isAgentTurnActive = self.turnActivity.isActive
+        let isActive = self.turnActivity.isActive
+        if self.isAgentTurnActive != isActive { self.isAgentTurnActive = isActive }
     }
 
     private func handleSessionMessage(_ event: EventFrame) {
@@ -4347,6 +4441,8 @@ public final class ChatStore {
         let message = messageValue["id"]?.stringValue?.isEmpty == false
             ? decoded
             : decoded.identifiedByContent()
+        // Background chats also receive message events; selection is not a prerequisite.
+        self.observeSidebarMessage(message, sessionKey: eventSessionKey, fallbackTime: Date().timeIntervalSince1970 * 1000)
         if message.role == "assistant",
            !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message.mediaPaths.isEmpty || !message.managedAttachments.isEmpty || message.blocks.contains(where: { $0.normalizedType == "image" }),
            !["NO_REPLY", "HEARTBEAT_OK"].contains(message.text.trimmingCharacters(in: .whitespacesAndNewlines)),
