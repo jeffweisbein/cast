@@ -1,5 +1,46 @@
 import SwiftUI
 
+/// Whether the composer shows its model/reasoning control inline. Everyday writing stays
+/// quiet by default; advanced controls are an explicit, separate opt-in (independent of
+/// "Show agent's work"). People who already used Cast keep the control they had.
+enum ComposerPreferences {
+    static let showsModelControlsKey = "composer.showsModelControls"
+    /// Written by earlier releases once someone has set up or onboarded, so their presence
+    /// means this install predates the quiet composer.
+    static let priorUseKeys = ["cast.workspaceProfiles.v2", "cast.selectedWorkspace", CastOnboarding.completionKey]
+
+    /// Resolves the stored choice once, before anything else on this launch writes the
+    /// prior-use keys. An explicit choice always wins and is never rewritten.
+    @discardableResult
+    static func migrate(defaults: UserDefaults) -> Bool {
+        let existingUser = self.priorUseKeys.contains { defaults.object(forKey: $0) != nil }
+        if defaults.object(forKey: "showAgentWork") == nil {
+            defaults.set(existingUser, forKey: "showAgentWork")
+        }
+        if let stored = defaults.object(forKey: self.showsModelControlsKey) as? Bool { return stored }
+        defaults.set(existingUser, forKey: self.showsModelControlsKey)
+        return existingUser
+    }
+
+    /// Inline control visibility. A pending model change always stays visible, so a send
+    /// never silently uses settings the writer can't see.
+    static func showsInlineControl(optedIn: Bool, hasPendingChange: Bool) -> Bool {
+        optedIn || hasPendingChange
+    }
+}
+
+/// How tall the iOS message field may grow before it scrolls internally.
+enum ComposerLayout {
+    /// Short heights (landscape phone, keyboard docked) keep the transcript visible; a wide
+    /// regular-width canvas (iPad, Duo, large landscape) has room for real drafting; at
+    /// accessibility text sizes each line is already tall, so fewer lines fill the same space.
+    static func maximumLines(verticalCompact: Bool, regularWidth: Bool, accessibilitySize: Bool) -> Int {
+        if verticalCompact { return 2 }
+        if accessibilitySize { return regularWidth ? 5 : 3 }
+        return regularWidth ? 10 : 5
+    }
+}
+
 /// The conversation's reported model, and the way into its model and reasoning settings.
 /// Session metadata updates independently of the field editor and streamed transcript, so
 /// this is its own view with its own observation scope.

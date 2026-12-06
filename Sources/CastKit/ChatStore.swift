@@ -546,6 +546,7 @@ public final class ChatStore {
                 }
                 return
             }
+            if self.activityInspectorReplyID != nil { self.activityInspectorReplyID = nil }
             if newValue != nil { self.detailNavigationRequest &+= 1 }
             self.beginOpeningSelectedSession(previous: oldValue)
             self.publishCachedAgentIdentityAndRefresh()
@@ -572,8 +573,10 @@ public final class ChatStore {
     public var sideChatDiscoveryError: String? { sideChatStorageError ?? sideChatRefreshError ?? sideChatArchiveSyncError }
     public var isSideChatPresented = false {
         didSet {
-            // One trailing inspector: Side chat and Result review are mutually exclusive.
+            // One trailing inspector: Side chat, Result review and Reply activity are
+            // mutually exclusive.
             if isSideChatPresented, isResultReviewPresented { isResultReviewPresented = false }
+            if isSideChatPresented, activityInspectorReplyID != nil { activityInspectorReplyID = nil }
             sideChatArchive.isPresented = isSideChatPresented
             persistSideChatArchive()
         }
@@ -582,7 +585,27 @@ public final class ChatStore {
     public var isResultReviewPresented = false {
         didSet {
             if isResultReviewPresented, isSideChatPresented { isSideChatPresented = false }
+            if isResultReviewPresented, activityInspectorReplyID != nil { activityInspectorReplyID = nil }
         }
+    }
+    /// The reply whose recorded activity the trailing inspector shows (transient). On a
+    /// compact iPhone the same inspector presents as a sheet.
+    public var activityInspectorReplyID: String? {
+        didSet {
+            guard activityInspectorReplyID != nil else { return }
+            if isSideChatPresented { isSideChatPresented = false }
+            if isResultReviewPresented { isResultReviewPresented = false }
+        }
+    }
+    @ObservationIgnored private var replyActivityCache: (revision: Int, index: ReplyActivityIndex)?
+    /// Reply-anchored tool activity for the loaded transcript, rebuilt once per transcript
+    /// revision rather than per rendered row.
+    public var replyActivityIndex: ReplyActivityIndex {
+        let revision = self.transcriptRevision
+        if let cached = self.replyActivityCache, cached.revision == revision { return cached.index }
+        let index = ReplyActivityIndex.build(from: self.messages)
+        self.replyActivityCache = (revision, index)
+        return index
     }
     public var savedSideChats: [SavedSideChat] { sideChats(archived: false) }
     public var archivedSideChats: [SavedSideChat] { sideChats(archived: true) }
@@ -1320,7 +1343,10 @@ public final class ChatStore {
     public func movePinnedChat(_ key: String, by offset: Int) {
         let rows = personalChats.filter { isSessionPinned($0.key) }
         guard let index = rows.firstIndex(where: { $0.key == key }), rows.indices.contains(index + offset) else { return }
-        var order = rows.map(\.key); order.swapAt(index, index + offset)
+        guard offset != 0 else { return }
+        var order = rows.map(\.key)
+        let moved = order.remove(at: index)
+        order.insert(moved, at: index + offset)
         var preferences = sidebarPreferences
         for (index, key) in order.enumerated() { preferences.updateChat(key) { $0.rank = Double(index) } }
         guard saveSidebarPreferences(preferences) else { return }

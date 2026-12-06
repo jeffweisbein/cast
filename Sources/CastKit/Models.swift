@@ -678,6 +678,10 @@ public struct ExecApproval: Decodable, Identifiable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey { case id, request, createdAtMs, expiresAtMs }
 
+    public func belongs(to session: String?) -> Bool {
+        SessionKeyMatcher.matches(self.request.sessionKey, session)
+    }
+
     public var commandText: String {
         self.request.systemRunPlan?.commandPreview
             ?? self.request.systemRunPlan?.commandText

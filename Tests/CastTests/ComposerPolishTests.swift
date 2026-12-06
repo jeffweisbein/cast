@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import Cast
 
@@ -337,5 +338,228 @@ final class IOSComposerStructureTests: XCTestCase {
         XCTAssertTrue(sheet.contains("changeSessionModel(key: self.sessionKey, reference: reference, effort: effort)"))
         XCTAssertTrue(sheet.contains("loadModelChoices(for: self.sessionKey)"))
         XCTAssertFalse(sheet.contains("changeSessionModel(key: self.store.selectedSessionKey"))
+    }
+}
+
+/// The orange workspace preview: reply-owned activity, the quiet composer opt-in, the
+/// writing rail and the brand palette's measured contrast.
+final class OrangeWorkspacePreviewTests: XCTestCase {
+    private let base: Double = 1_784_600_000_000
+
+    private func text(_ text: String, role: String = "assistant", id: String, offset: Double = 0, model: String? = nil) -> ChatMessage {
+        ChatMessage(
+            id: id, role: role,
+            blocks: [ChatContentBlock(type: "text", text: text, thinking: nil, name: nil, mimeType: nil, fileName: nil)],
+            timestamp: self.base + offset, responseModel: model)
+    }
+
+    private func tool(_ name: String, callID: String, id: String, offset: Double = 0, args: [String: Any?] = [:]) -> ChatMessage {
+        ChatMessage(
+            id: id, role: "assistant",
+            blocks: [ChatContentBlock(
+                type: "toolCall", text: nil, thinking: nil, name: name, mimeType: nil, fileName: nil,
+                id: callID, arguments: AnyCodable(args.mapValues { AnyCodable($0) }))],
+            timestamp: self.base + offset)
+    }
+
+    private func toolResult(id: String, role: String = "toolResult") -> ChatMessage {
+        ChatMessage(
+            id: id, role: role,
+            blocks: [ChatContentBlock(type: "toolResult", text: "ok", thinking: nil, name: nil, mimeType: nil, fileName: nil)],
+            timestamp: self.base)
+    }
+
+    func testQuietApprovalMatchesItsChatAcrossGatewayKeyForms() throws {
+        let approval = try JSONDecoder().decode(ExecApproval.self, from: Data(
+            #"{"id":"a1","request":{"sessionKey":"main"}}"#.utf8))
+        XCTAssertTrue(approval.belongs(to: "agent:main:main"))
+        XCTAssertFalse(approval.belongs(to: "agent:main:other"))
+        XCTAssertFalse(approval.belongs(to: nil))
+    }
+
+    // MARK: Reply activity
+
+    func testActivityBelongsOnlyToItsOwnTurnAndAnchorsOnTheFinalReply() throws {
+        let index = ReplyActivityIndex.build(from: [
+            self.text("Fix the build", role: "user", id: "u1"),
+            self.text("Looking.", id: "a1", offset: 1000),
+            self.tool("bash", callID: "c1", id: "t1", offset: 2000, args: ["command": "make test"]),
+            self.toolResult(id: "r1"),
+            self.tool("Edit", callID: "c2", id: "t2", offset: 3000, args: ["file_path": "/src/a.swift"]),
+            self.text("Fixed.", id: "a2", offset: 65_000, model: "gpt-6-astra"),
+            self.text("Thanks", role: "user", id: "u2", offset: 70_000),
+            self.tool("Read", callID: "c3", id: "t3", offset: 71_000),
+            self.text("Here it is.", id: "a3", offset: 72_000),
+        ])
+        let first = try XCTUnwrap(index.activity(id: "a2"))
+        XCTAssertEqual(first.records.map(\.id), ["c1", "c2"], "Only calls from this turn")
+        XCTAssertEqual(first.records.map(\.summary), ["make test", "/src/a.swift"])
+        XCTAssertEqual(first.records.first?.displayName, "Bash")
+        XCTAssertEqual(first.promptExcerpt, "Fix the build")
+        XCTAssertEqual(first.models, ["gpt-6-astra"])
+        XCTAssertEqual(first.elapsed ?? -1, 65, accuracy: 0.001)
+        XCTAssertEqual(first.stepSummary, "2 tool steps")
+        XCTAssertNil(index.activity(id: "a1"), "Interim text in a turn is not the anchor")
+
+        let second = try XCTUnwrap(index.activity(id: "a3"))
+        XCTAssertEqual(second.records.map(\.id), ["c3"])
+        XCTAssertEqual(second.promptExcerpt, "Thanks")
+        XCTAssertTrue(second.models.isEmpty, "No model is claimed when none was reported")
+        XCTAssertEqual(index.activity(inGroupMessageIDs: ["a1", "a2"])?.id, "a2")
+    }
+
+    func testTurnsWithoutRecordedToolsHaveNoActivity() {
+        let index = ReplyActivityIndex.build(from: [
+            self.text("Hi", role: "user", id: "u1"),
+            self.text("Hello!", id: "a1"),
+        ])
+        XCTAssertNil(index.activity(id: "a1"))
+        XCTAssertNil(index.activity(inGroupMessageIDs: ["a1"]))
+        XCTAssertEqual(index, .empty)
+    }
+
+    func testBodylessUserToolResultsDoNotSplitTheTurn() throws {
+        let index = ReplyActivityIndex.build(from: [
+            self.text("Run it", role: "user", id: "u1"),
+            self.tool("Bash", callID: "c1", id: "t1"),
+            self.toolResult(id: "r1", role: "user"),
+            self.text("Done.", id: "a1"),
+        ])
+        let activity = try XCTUnwrap(index.activity(id: "a1"))
+        XCTAssertEqual(activity.records.map(\.id), ["c1"])
+        XCTAssertEqual(activity.promptMessageID, "u1")
+    }
+
+    func testDuplicateCallIDsAreListedOnceAndMissingTimestampsOmitElapsed() throws {
+        let replay = ChatMessage(
+            id: "t2", role: "assistant",
+            blocks: [ChatContentBlock(type: "toolCall", text: nil, thinking: nil, name: "Bash", mimeType: nil, fileName: nil, id: "c1")],
+            timestamp: nil)
+        let reply = ChatMessage(
+            id: "a1", role: "assistant",
+            blocks: [ChatContentBlock(type: "text", text: "Done", thinking: nil, name: nil, mimeType: nil, fileName: nil)],
+            timestamp: nil)
+        let index = ReplyActivityIndex.build(from: [
+            self.text("Go", role: "user", id: "u1"),
+            self.tool("Bash", callID: "c1", id: "t1"),
+            replay,
+            reply,
+        ])
+        let activity = try XCTUnwrap(index.activity(id: "a1"))
+        XCTAssertEqual(activity.records.count, 1)
+        XCTAssertNil(activity.elapsed, "Elapsed is shown only when both ends carry timestamps")
+    }
+
+    func testAnswersOnlyFilterKeepsTheActivityAnchorVisible() throws {
+        let messages = [
+            self.text("Fix it", role: "user", id: "u1"),
+            self.text("Looking.", id: "a1"),
+            self.tool("Bash", callID: "c1", id: "t1"),
+            self.text("Fixed.", id: "a2"),
+        ]
+        let anchor = try XCTUnwrap(ReplyActivityIndex.build(from: messages).activity(id: "a2"))
+        let visibleIDs = TranscriptBuilder.answers(from: messages).map(\.id)
+        XCTAssertTrue(visibleIDs.contains(anchor.id), "Hiding agent work must not hide the way into its activity")
+    }
+
+    // MARK: Composer opt-in
+
+    private func isolatedDefaults() -> UserDefaults {
+        let name = "cast.tests.orange.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
+    func testFreshInstallStartsQuietAndExistingInstallKeepsModelControls() {
+        let fresh = self.isolatedDefaults()
+        XCTAssertFalse(ComposerPreferences.migrate(defaults: fresh))
+        XCTAssertEqual(fresh.object(forKey: ComposerPreferences.showsModelControlsKey) as? Bool, false)
+
+        let existing = self.isolatedDefaults()
+        existing.set(Data(), forKey: "cast.workspaceProfiles.v2")
+        XCTAssertTrue(ComposerPreferences.migrate(defaults: existing))
+        // Later prior-use writes never flip a resolved choice.
+        fresh.set("w", forKey: "cast.selectedWorkspace")
+        XCTAssertFalse(ComposerPreferences.migrate(defaults: fresh))
+    }
+
+    func testExplicitModelControlChoiceIsNeverRewritten() {
+        let defaults = self.isolatedDefaults()
+        defaults.set(true, forKey: ComposerPreferences.showsModelControlsKey)
+        XCTAssertTrue(ComposerPreferences.migrate(defaults: defaults))
+        defaults.set(false, forKey: ComposerPreferences.showsModelControlsKey)
+        defaults.set("w", forKey: "cast.selectedWorkspace")
+        XCTAssertFalse(ComposerPreferences.migrate(defaults: defaults))
+    }
+
+    func testPendingModelChangeStaysVisibleWhenControlsAreOff() {
+        XCTAssertFalse(ComposerPreferences.showsInlineControl(optedIn: false, hasPendingChange: false))
+        XCTAssertTrue(ComposerPreferences.showsInlineControl(optedIn: false, hasPendingChange: true))
+        XCTAssertTrue(ComposerPreferences.showsInlineControl(optedIn: true, hasPendingChange: false))
+    }
+
+    func testComposerLineLimitsFollowLayout() {
+        XCTAssertEqual(ComposerLayout.maximumLines(verticalCompact: true, regularWidth: true, accessibilitySize: false), 2)
+        XCTAssertEqual(ComposerLayout.maximumLines(verticalCompact: false, regularWidth: false, accessibilitySize: false), 5)
+        XCTAssertEqual(ComposerLayout.maximumLines(verticalCompact: false, regularWidth: false, accessibilitySize: true), 3)
+        XCTAssertEqual(ComposerLayout.maximumLines(verticalCompact: false, regularWidth: true, accessibilitySize: false), 10)
+        XCTAssertEqual(ComposerLayout.maximumLines(verticalCompact: false, regularWidth: true, accessibilitySize: true), 5)
+    }
+
+    // MARK: Rail, sidebar order, brand
+
+    func testRailShowsOnlyOnWideCollapsedLayoutsAndOnlyExpansionEndsWritingMode() {
+        XCTAssertTrue(WorkspaceRailState.showsRail(eligible: true, visibility: .detailOnly))
+        XCTAssertFalse(WorkspaceRailState.showsRail(eligible: false, visibility: .detailOnly))
+        XCTAssertFalse(WorkspaceRailState.showsRail(eligible: true, visibility: .all))
+        XCTAssertEqual(WorkspaceRailState.persistedValue(current: true, visibility: .all), false)
+        XCTAssertNil(WorkspaceRailState.persistedValue(current: true, visibility: .doubleColumn))
+        XCTAssertNil(WorkspaceRailState.persistedValue(current: false, visibility: .detailOnly),
+                     "A system auto-collapse must not persist writing mode")
+        XCTAssertNil(WorkspaceRailState.persistedValue(current: true, visibility: .automatic))
+    }
+
+    func testAppIconsMatchPersonalTitlesWithoutProjectMetadata() {
+        for (title, asset) in [("Cast", "CastMark"), ("Cackles", "RailCackles"), ("RunPR", "RailRunPR"),
+                               ("Paper Pal", "RailPaperPal"), ("  hype LAB ", "RailHypeLab")] {
+            XCTAssertEqual(ChatArtwork.asset(category: nil, title: title), asset)
+        }
+        XCTAssertEqual(ChatArtwork.asset(category: "General", title: "RunPR"), "RailRunPR")
+        XCTAssertEqual(ChatArtwork.asset(category: "Cackles", title: "Ship an update"), "RailCackles")
+        XCTAssertNil(ChatArtwork.asset(category: nil, title: "Forecast"))
+        XCTAssertNil(ChatArtwork.asset(category: nil, title: "Social"))
+    }
+
+    func testRailMonograms() {
+        XCTAssertEqual(WorkspaceRail.monogram(for: "Cast release"), "CR")
+        XCTAssertEqual(WorkspaceRail.monogram(for: "runpr"), "R")
+        XCTAssertEqual(WorkspaceRail.monogram(for: "  "), "#")
+    }
+
+    func testRecentOrderSortsOnlyByRealActivityAndKeepsNameOrderOtherwise() {
+        func row(_ key: String, _ updated: Double?) -> SessionRow {
+            SessionRow(key: key, kind: "direct", displayName: key, derivedTitle: nil, lastMessagePreview: nil,
+                       channel: nil, updatedAt: updated, unread: nil, pinned: nil,
+                       hasActiveRun: nil, model: nil, status: nil, abortedLastRun: nil)
+        }
+        let rows = [row("a", 1_000), row("b", nil), row("c", 3_000), row("d", nil)]
+        XCTAssertEqual(PersonalChatOrder.ordered(rows, by: .name).map(\.key), ["a", "b", "c", "d"])
+        XCTAssertEqual(PersonalChatOrder.ordered(rows, by: .recent).map(\.key), ["c", "a", "b", "d"])
+        XCTAssertEqual(PersonalChatOrder.sectionTitle(.recent, hasPinned: true), "Recent")
+        XCTAssertEqual(PersonalChatOrder.sectionTitle(.name, hasPinned: true), "Other chats")
+        XCTAssertEqual(PersonalChatOrder.sectionTitle(.name, hasPinned: false), "Your chats")
+    }
+
+    func testBrandAccentMeetsTextContrastInEveryAppearance() {
+        let white = CastBrand.RGB(red: 1, green: 1, blue: 1)
+        let black = CastBrand.RGB(red: 0, green: 0, blue: 0)
+        XCTAssertGreaterThanOrEqual(CastBrand.contrast(CastBrand.light, white), 4.5)
+        XCTAssertGreaterThanOrEqual(CastBrand.contrast(CastBrand.lightHighContrast, white), 7)
+        XCTAssertGreaterThanOrEqual(CastBrand.contrast(CastBrand.dark, black), 4.5)
+        XCTAssertGreaterThanOrEqual(CastBrand.contrast(CastBrand.darkHighContrast, black), 7)
+        // Send-button glyphs on the solid accent.
+        XCTAssertGreaterThanOrEqual(CastBrand.contrast(CastBrand.light, CastBrand.onLight), 4.5)
+        XCTAssertGreaterThanOrEqual(CastBrand.contrast(CastBrand.dark, CastBrand.onDark), 4.5)
     }
 }

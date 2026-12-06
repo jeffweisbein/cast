@@ -64,7 +64,7 @@ struct PinnedChatSwitcher: View {
         HStack(spacing: 10) {
             Image(systemName: entry.isSelected ? "checkmark" : "pin.fill")
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(entry.isSelected ? Color.accentColor : Color.secondary)
+                .foregroundStyle(entry.isSelected ? CastBrand.accent : Color.secondary)
                 .frame(width: 18)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
@@ -83,7 +83,7 @@ struct PinnedChatSwitcher: View {
         }
         .padding(.horizontal, 16)
         .frame(minHeight: 48)
-        .background(entry.isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
+        .background(entry.isSelected ? CastBrand.chipFill : Color.clear)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(entry.isSelected ? .isSelected : [])

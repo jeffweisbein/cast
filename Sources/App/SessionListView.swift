@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// How unpinned chats are listed. Pinned chats always keep the order the user chose.
+enum PersonalChatOrder: String, CaseIterable, Identifiable {
+    case name
+    case recent
+
+    var id: String { self.rawValue }
+    var title: String { self == .name ? "Name" : "Recent activity" }
+    static let storageKey = "sidebar.otherChatsOrder"
+
+    /// Newest activity first; chats with no timestamp keep their relative name order last.
+    static func ordered(_ rows: [SessionRow], by order: Self) -> [SessionRow] {
+        guard order == .recent else { return rows }
+        return rows.enumerated().sorted { lhs, rhs in
+            switch (lhs.element.updatedDate, rhs.element.updatedDate) {
+            case let (l?, r?) where l != r: return l > r
+            case (.some, .none): return true
+            case (.none, .some): return false
+            default: return lhs.offset < rhs.offset
+            }
+        }.map(\.element)
+    }
+
+    static func sectionTitle(_ order: Self, hasPinned: Bool) -> String {
+        if order == .recent { return "Recent" }
+        return hasPinned ? "Other chats" : "Your chats"
+    }
+}
+
 /// A flat personal chat list. Gateway inventory belongs in Manage Chats, not navigation.
 struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -24,6 +52,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     @State private var renameText = ""
     @State private var query = ""
     @State private var workFilter: ChatWorkFilter = .all
+    @AppStorage(PersonalChatOrder.storageKey) private var otherChatsOrder: PersonalChatOrder = .name
     /// Re-evaluates time-bound states (question/approval/agent-note expiry) without a
     /// per-row timer; the sidebar is reduced once per tick.
     @State private var stateClock = Date()
@@ -134,6 +163,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search chats", text: $query).textFieldStyle(.plain)
                     .accessibilityIdentifier("personal-chat-search")
+                orderMenu
                 // Short heights (landscape phone, keyboard up) drop the bottom controls, so
                 // New chat stays reachable inline instead.
                 if compact { newChatButton }
@@ -149,6 +179,36 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                 ChatFilterBar(filter: $workFilter, counts: counts).padding(.bottom, 6)
             }
         }
+    }
+
+    /// Pinned stays first and user-ordered; this only reorders the rest.
+    private var orderMenu: some View {
+        Menu {
+            Picker("Sort other chats", selection: $otherChatsOrder) {
+                ForEach(PersonalChatOrder.allCases) { order in
+                    Text(order.title).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: otherChatsOrder == .recent ? "clock" : "arrow.up.arrow.down")
+                .foregroundStyle(otherChatsOrder == .recent ? AnyShapeStyle(CastBrand.accent) : AnyShapeStyle(.secondary))
+                #if os(iOS)
+                .frame(width: 44, height: 44)
+                #endif
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #if os(iOS)
+        // Keep the search row its original height; the 44pt hit area overhangs it.
+        .padding(.vertical, -11)
+        #endif
+        .help("Sort chats")
+        .accessibilityLabel("Sort chats")
+        .accessibilityValue(otherChatsOrder.title)
+        .accessibilityIdentifier("personal-chat-order")
     }
 
     private var newChatButton: some View {
@@ -169,7 +229,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         // Filtering keeps the pinned-first, user-chosen order; it never re-sorts by state.
         let rows = ChatWorkStateReducer.filter(searched, by: compact ? .all : workFilter, states: states)
         let pinned = rows.filter { store.isSessionPinned($0.key) }
-        let other = rows.filter { !store.isSessionPinned($0.key) }
+        let other = PersonalChatOrder.ordered(rows.filter { !store.isSessionPinned($0.key) }, by: otherChatsOrder)
         if compact {
             ForEach(pinned + other) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) }
         } else {
@@ -177,7 +237,9 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                 Section("Pinned") { ForEach(pinned) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) } }
             }
             if !other.isEmpty {
-                Section(pinned.isEmpty ? "Your chats" : "Other chats") { ForEach(other) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) } }
+                Section(PersonalChatOrder.sectionTitle(otherChatsOrder, hasPinned: !pinned.isEmpty)) {
+                    ForEach(other) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) }
+                }
             }
         }
         if rows.isEmpty {
@@ -231,7 +293,8 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                     preview: SidebarGrouper.cleanPreview(row.lastMessagePreview),
                     updated: row.updatedDate,
                     unread: store.unreadCount(for: row.key) > 0 || row.isUnread,
-                    state: state)
+                    state: state,
+                    artwork: ChatListArtwork(workspace: store.profile.id, row: row, title: store.chatTitle(row)))
             }.buttonStyle(.plain).accessibilityIdentifier("personal-chat-" + row.key)
             Menu { actions(row) } label: {
                 Image(systemName: "ellipsis").foregroundColor(colorScheme == .dark ? Color.white.opacity(0.8) : Color.black.opacity(0.6)).frame(width: 44, height: 44).contentShape(Rectangle())
@@ -245,7 +308,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         }
         .tag(row.key)
         .padding(.horizontal, 6)
-        .background(isSelected(row) ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(isSelected(row) ? CastBrand.selectionFill : Color.clear, in: RoundedRectangle(cornerRadius: 7))
         .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
         .accessibilityAddTraits(isSelected(row) ? .isSelected : [])
         .contextMenu { actions(row) }

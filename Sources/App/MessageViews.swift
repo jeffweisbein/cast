@@ -4,11 +4,109 @@ import SwiftUI
 enum Theme {
     #if os(macOS)
     static let canvas = Color(nsColor: .textBackgroundColor)
-    static let userBubble = Color.accentColor.opacity(0.14)
+    static let userBubble = CastBrand.accent.opacity(0.14)
     #else
     static let canvas = Color(uiColor: .systemBackground)
-    static let userBubble = Color.accentColor.opacity(0.16)
+    static let userBubble = CastBrand.accent.opacity(0.16)
     #endif
+}
+
+/// Cast's warm orange, taken from the app icon. Adaptive rather than one hex value: the
+/// light variant is deep enough for text on white (≥ 4.5:1), the dark variant lifts toward
+/// the icon's coral so it stays legible on black, and Increase Contrast pushes each further.
+/// Applied as the app-wide `.tint`, so system controls, the send button and selection follow
+/// it without per-view overrides; on macOS it also replaces the system accent in Cast's own
+/// surfaces (`Color.accentColor` there tracks the user's System Settings accent instead).
+enum CastBrand {
+    struct RGB: Equatable { let red: Double; let green: Double; let blue: Double }
+
+    static let light = RGB(red: 0.773, green: 0.306, blue: 0.106)          // #C54E1B
+    static let lightHighContrast = RGB(red: 0.600, green: 0.212, blue: 0.035) // #993609, ≈7.3:1 on white
+    static let dark = RGB(red: 1.000, green: 0.584, blue: 0.392)           // #FF9564
+    static let darkHighContrast = RGB(red: 1.000, green: 0.690, blue: 0.537) // #FFB089
+
+    static func rgb(dark isDark: Bool, highContrast: Bool) -> RGB {
+        switch (isDark, highContrast) {
+        case (false, false): return self.light
+        case (false, true): return self.lightHighContrast
+        case (true, false): return self.dark
+        case (true, true): return self.darkHighContrast
+        }
+    }
+
+    #if os(macOS)
+    static let nsAccent = NSColor(name: "CastAccent") { appearance in
+        let match = appearance.bestMatch(from: [
+            .aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
+        ])
+        let isDark = match == .darkAqua || match == .accessibilityHighContrastDarkAqua
+        let highContrast = match == .accessibilityHighContrastAqua || match == .accessibilityHighContrastDarkAqua
+        let rgb = CastBrand.rgb(dark: isDark, highContrast: highContrast)
+        return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+    }
+    static let accent = Color(nsColor: nsAccent)
+    #else
+    static let uiAccent = UIColor { traits in
+        let rgb = CastBrand.rgb(
+            dark: traits.userInterfaceStyle == .dark,
+            highContrast: traits.accessibilityContrast == .high)
+        return UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+    }
+    static let accent = Color(uiColor: uiAccent)
+    #endif
+
+    /// Glyphs drawn on a solid accent fill (the send button). White on the light orange,
+    /// near-black on the dark-mode coral, where white would fall to ~2:1.
+    static let onLight = RGB(red: 1, green: 1, blue: 1)
+    static let onDark = RGB(red: 0.11, green: 0.07, blue: 0.05)
+    #if os(macOS)
+    static let onAccent = Color(nsColor: NSColor(name: "CastOnAccent") { appearance in
+        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let rgb = isDark ? CastBrand.onDark : CastBrand.onLight
+        return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+    })
+    #else
+    static let onAccent = Color(uiColor: UIColor { traits in
+        let rgb = traits.userInterfaceStyle == .dark ? CastBrand.onDark : CastBrand.onLight
+        return UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+    })
+    #endif
+
+    /// Quiet fills for selection and chips; the text on them stays primary.
+    static let selectionFill = accent.opacity(0.14)
+    static let chipFill = accent.opacity(0.10)
+
+    /// WCAG 2.x relative luminance and contrast ratio, so the palette is checked, not eyeballed.
+    static func relativeLuminance(_ rgb: RGB) -> Double {
+        func channel(_ value: Double) -> Double {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(rgb.red) + 0.7152 * channel(rgb.green) + 0.0722 * channel(rgb.blue)
+    }
+
+    static func contrast(_ lhs: RGB, _ rhs: RGB) -> Double {
+        let a = self.relativeLuminance(lhs), b = self.relativeLuminance(rhs)
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+}
+
+/// The real app icon, used as Cast's brand mark in chrome. Decorative by default: every
+/// placement sits next to text that already names the workspace or action.
+struct CastBrandMark: View {
+    var size: CGFloat = 28
+    var body: some View {
+        Image("CastMark")
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(1, contentMode: .fit)
+            .frame(width: self.size, height: self.size)
+            .clipShape(RoundedRectangle(cornerRadius: self.size * 0.225, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: self.size * 0.225, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            }
+            .accessibilityHidden(true)
+    }
 }
 
 struct MessageGroupView: View, Equatable {
@@ -22,6 +120,12 @@ struct MessageGroupView: View, Equatable {
     let onRetrySend: (String) -> Void
     var onAskAbout: ((String) -> Void)? = nil
     var downloadAttachment: (@MainActor (ManagedChatAttachment) async throws -> URL)? = nil
+    /// Recorded tool activity anchored to this reply. Nil when the turn recorded none, so
+    /// the entry point is omitted rather than shown empty.
+    var activity: ReplyActivity? = nil
+    var showsInlineActivity = true
+    var isActivitySelected = false
+    var onShowActivity: ((String) -> Void)? = nil
     @State private var showsTime = false
     @State private var retryUncertainID: String?
 
@@ -36,6 +140,10 @@ struct MessageGroupView: View, Equatable {
             && lhs.workspaceID == rhs.workspaceID
             && lhs.agentID == rhs.agentID
             && (lhs.onAskAbout != nil) == (rhs.onAskAbout != nil)
+            && lhs.showsInlineActivity == rhs.showsInlineActivity
+            && lhs.activity == rhs.activity
+            && lhs.isActivitySelected == rhs.isActivitySelected
+            && (lhs.onShowActivity != nil) == (rhs.onShowActivity != nil)
     }
 
     var body: some View {
@@ -97,6 +205,26 @@ struct MessageGroupView: View, Equatable {
                                     onAskAbout(message.text)
                                 }.font(.caption).buttonStyle(.borderless)
                             }
+                        }
+                    }
+                    if let activity, let onShowActivity {
+                        if self.showsInlineActivity {
+                            ReplyActivityChip(activity: activity, isSelected: self.isActivitySelected) {
+                                onShowActivity(activity.id)
+                            }
+                        } else {
+                            Menu {
+                                Button("View activity", systemImage: "list.bullet.rectangle") {
+                                    onShowActivity(activity.id)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Reply options")
+                            .accessibilityIdentifier("reply-options-" + activity.id)
                         }
                     }
                 }
@@ -432,7 +560,7 @@ extension MarkdownUI.Theme {
             FontFamilyVariant(.monospaced)
             FontSize(.em(0.9))
             ForegroundColor(.accentColor)
-            BackgroundColor(Color.accentColor.opacity(0.08))
+            BackgroundColor(CastBrand.accent.opacity(0.08))
         }
         .codeBlock { configuration in
             CodeBlockView(language: configuration.language, code: configuration.content)

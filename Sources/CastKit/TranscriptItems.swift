@@ -736,3 +736,133 @@ public struct TranscriptFollowState: Sendable, Equatable {
         self.followsLatest = true
     }
 }
+
+// MARK: - Per-reply activity
+
+/// One tool call the gateway recorded for a reply's turn. Only recorded fields are carried:
+/// Cast never infers results, durations or success for a call the transcript didn't report.
+public struct ReplyActivityRecord: Identifiable, Sendable, Equatable {
+    public let id: String
+    /// Raw tool name as recorded; `displayName` is what the UI shows.
+    public let name: String
+    public let summary: String?
+    /// The assistant message that issued the call.
+    public let messageID: String
+    public let date: Date?
+
+    public var displayName: String { ToolStep(id: self.id, name: self.name, summary: nil).displayName }
+}
+
+/// The recorded work behind one reply: every tool call between the user's prompt and the
+/// next prompt, anchored to the last assistant message in that turn that the reader can see.
+/// Built only from transcript rows, so a turn without recorded tool calls has no activity
+/// (and no entry) rather than an empty or invented one.
+public struct ReplyActivity: Identifiable, Sendable, Equatable {
+    /// The anchor reply message id. Stable across "Show agent's work" on and off, because
+    /// the answers-only filter keeps the final text message of each assistant stretch.
+    public let id: String
+    public let promptMessageID: String?
+    public let promptExcerpt: String?
+    public let records: [ReplyActivityRecord]
+    /// Distinct models the gateway reported on assistant rows in this turn, in order.
+    public let models: [String]
+    public let promptDate: Date?
+    public let replyDate: Date?
+
+    public var stepSummary: String {
+        let count = self.records.count
+        return "\(count) tool \(count == 1 ? "step" : "steps")"
+    }
+
+    /// Distinct tool names in first-appearance order with counts, as in a collapsed run.
+    public var countSummary: String {
+        ToolRun(id: self.id, steps: self.records.map {
+            ToolStep(id: $0.id, name: $0.name, summary: $0.summary)
+        }).countSummary
+    }
+
+    /// Prompt-to-reply span, only when both ends carry real timestamps in order.
+    public var elapsed: TimeInterval? {
+        guard let start = self.promptDate, let end = self.replyDate, end >= start else { return nil }
+        return end.timeIntervalSince(start)
+    }
+}
+
+/// Reply-anchored activity for a whole transcript, rebuilt per transcript revision.
+public struct ReplyActivityIndex: Sendable, Equatable {
+    public static let empty = ReplyActivityIndex(byReplyID: [:])
+    public private(set) var byReplyID: [String: ReplyActivity]
+
+    public func activity(id: String) -> ReplyActivity? { self.byReplyID[id] }
+
+    /// The activity anchored inside a rendered group, if any. A group holds at most one
+    /// anchor: anchors are the last visible assistant message of a turn, and a user message
+    /// always ends an assistant group.
+    public func activity(inGroupMessageIDs ids: some Sequence<String>) -> ReplyActivity? {
+        guard !self.byReplyID.isEmpty else { return nil }
+        for id in ids {
+            if let activity = self.byReplyID[id] { return activity }
+        }
+        return nil
+    }
+
+    public static func build(from messages: [ChatMessage]) -> ReplyActivityIndex {
+        var result: [String: ReplyActivity] = [:]
+        var prompt: ChatMessage?
+        var records: [ReplyActivityRecord] = []
+        var seenRecordIDs: Set<String> = []
+        var models: [String] = []
+        var anchor: ChatMessage?
+
+        func flush() {
+            defer {
+                records = []; seenRecordIDs = []; models = []; anchor = nil
+            }
+            guard let anchor, !records.isEmpty else { return }
+            let excerpt = prompt.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : String($0.prefix(280)) }
+            result[anchor.id] = ReplyActivity(
+                id: anchor.id,
+                promptMessageID: prompt?.id,
+                promptExcerpt: excerpt,
+                records: records,
+                models: models,
+                promptDate: prompt?.date,
+                replyDate: anchor.date)
+        }
+
+        func isVisible(_ message: ChatMessage) -> Bool {
+            !message.text.isEmpty || !message.mediaPaths.isEmpty
+                || !message.localImageData.isEmpty || !message.managedAttachments.isEmpty
+        }
+
+        for message in messages {
+            if message.role == "user" {
+                // Some transports carry tool results as body-less user rows. Those are part
+                // of the agent's turn, not a new prompt, and the transcript never shows them.
+                guard isVisible(message) else { continue }
+                flush()
+                prompt = message
+                continue
+            }
+            guard message.role == "assistant" else { continue }
+            for (index, block) in message.blocks.enumerated() where block.isToolCall {
+                let id = block.id ?? "\(message.id)-tool-\(index)"
+                guard seenRecordIDs.insert(id).inserted else { continue }
+                records.append(ReplyActivityRecord(
+                    id: id,
+                    name: block.name ?? "Tool",
+                    summary: TranscriptBuilder.toolSummary(name: block.name ?? "", arguments: block.arguments),
+                    messageID: message.id,
+                    date: message.date))
+            }
+            if let model = message.responseModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !model.isEmpty, !models.contains(model) {
+                models.append(model)
+            }
+            if isVisible(message) { anchor = message }
+        }
+        flush()
+        return ReplyActivityIndex(byReplyID: result)
+    }
+}

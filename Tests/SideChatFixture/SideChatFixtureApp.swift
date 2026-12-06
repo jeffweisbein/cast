@@ -275,8 +275,14 @@ struct FixtureLargeText: ViewModifier {
                 name: nil, mimeType: nil, fileName: nil)], timestamp: at)
         }
         let transcripts = TranscriptCache(workspaceID: profile.id, root: nil)
-        let castTurn = [text("u1", "user", "Make it easier to see which chats need me.", now - 300_000),
+        var castTurn = [text("u1", "user", "Make it easier to see which chats need me.", now - 300_000),
                         text("a1", "assistant", "I put the state beside each chat. Files are attached.", now - 180_000)]
+        if ProcessInfo.processInfo.arguments.contains("--reply-activity-fixture") {
+            castTurn.insert(ChatMessage(id: "lookup", role: "assistant", blocks: [
+                ChatContentBlock(type: "toolCall", text: nil, thinking: nil, name: "Read",
+                                 mimeType: nil, fileName: nil, id: "lookup-1")
+            ], timestamp: now - 240_000), at: 1)
+        }
         Task { await transcripts.save(castTurn, sessionKey: cast) }
         store.installDeliverablesForTesting([
             Deliverable(id: "fixture-a1", sessionKey: cast, messageID: "m2", title: "sidebar-states.png",
@@ -306,6 +312,11 @@ struct FixtureLargeText: ViewModifier {
                     "isSecret": true, "secretStore": ["name": "FIXTURE_KEY", "kind": "secret"]]]])
             event("exec.approval.requested", ["id": "typing-approval", "expiresAtMs": now + 3_600_000,
                 "request": ["command": "Review fixture report", "sessionKey": cast]])
+        }
+        if ProcessInfo.processInfo.arguments.contains("--custom-rail-icon-fixture") {
+            let key = Data(profile.id.utf8).base64EncodedString() + "." + Data(cast.utf8).base64EncodedString()
+            let icon = UIImage(systemName: "star.fill")!.pngData()!
+            UserDefaults.standard.set(icon, forKey: "cast.railIcon." + key)
         }
         // The operator's own pinned order, deliberately not alphabetical or by activity.
         for (index, key) in [cast, cackles, runpr, general].enumerated() {
