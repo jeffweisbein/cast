@@ -331,12 +331,13 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     }
 
     private func chatRowContent(_ row: SessionRow, state: ChatWorkState?, hovering: Bool) -> some View {
-        HStack(spacing: 4) {
+        let latest = store.sidebarMessage(for: row)
+        return HStack(spacing: 4) {
             Button { store.selectFromSidebar(row.key) } label: {
                 PersonalChatRowLabel(
                     title: store.chatTitle(row),
-                    preview: SidebarGrouper.cleanPreview(row.lastMessagePreview),
-                    updated: row.updatedDate,
+                    preview: latest.text,
+                    updated: latest.date,
                     unread: store.unreadCount(for: row.key) > 0 || row.isUnread,
                     state: state,
                     artwork: ChatListArtwork(workspace: store.profile.id, row: row, title: store.chatTitle(row)))
