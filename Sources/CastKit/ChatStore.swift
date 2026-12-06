@@ -426,7 +426,28 @@ public final class ChatStore {
     /// `messages.count` untouched. Views cannot observe "the transcript changed" through the
     /// count alone, which is why a history refresh never re-anchored the scroll position.
     public private(set) var transcriptRevision = 0
-    public private(set) var streamingText: String = ""
+    public private(set) var streamingText: String = "" {
+        didSet { sampleStreamingSidebarMessage() }
+    }
+    @ObservationIgnored private var nextSidebarSample: ContinuousClock.Instant?
+    private var streamingSidebarMessage: (key: String, text: String, date: Date)?
+
+    private func sampleStreamingSidebarMessage() {
+        guard !streamingText.isEmpty, let selectedSessionKey else {
+            nextSidebarSample = nil
+            if streamingSidebarMessage != nil { streamingSidebarMessage = nil }
+            return
+        }
+        let now = ContinuousClock.now
+        guard nextSidebarSample.map({ now >= $0 }) ?? true else { return }
+        nextSidebarSample = now.advanced(by: .seconds(1))
+        guard let text = SidebarGrouper.cleanPreview(String(streamingText.prefix(180))),
+              text != "NO_REPLY", text != "Heartbeat OK" else { return }
+        let key = SessionKeyMatcher.canonical(selectedSessionKey)
+        if streamingSidebarMessage?.key != key || streamingSidebarMessage?.text != text {
+            streamingSidebarMessage = (key, text, Date())
+        }
+    }
     public private(set) var streamingReasoningText: String = ""
     public private(set) var activeToolName: String?
     public private(set) var activeWorkItems: [AgentWorkItem] = []
@@ -1233,7 +1254,12 @@ public final class ChatStore {
     private var sidebarMessages: [String: SidebarMessage] = [:]
 
     func sidebarMessage(for row: SessionRow) -> (text: String?, date: Date?) {
-        if let message = sidebarMessages[SessionKeyMatcher.canonical(row.key)],
+        let key = SessionKeyMatcher.canonical(row.key)
+        if let stream = streamingSidebarMessage, stream.key == key,
+           SessionKeyMatcher.matches(selectedSessionKey, key) {
+            return (stream.text, stream.date)
+        }
+        if let message = sidebarMessages[key],
            message.sessionID == row.sessionId,
            row.lastMessagePreview == nil || row.lastMessagePreview == message.previousListText
                 || (row.updatedAt ?? 0) <= message.timestamp {

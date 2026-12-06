@@ -46,6 +46,17 @@ final class PersonalChatSidebarTests: XCTestCase {
         XCTAssertEqual(store.sidebarMessage(for: replacement).text, "Reset chat")
     }
 
+    @MainActor func testSidebarShowsAssistantStreamBeforeItsCommittedMessage() throws {
+        let store = store()
+        let stale = try row(chatKey, ["lastMessagePreview": "Old text"])
+        store.installSessionSnapshotForTesting([stale])
+        store.selectFromSidebar(chatKey)
+        let payload = ["sessionKey": chatKey, "state": "delta", "deltaText": "Live reply"]
+        store.handleEvent(try JSONDecoder().decode(EventFrame.self, from: data(["event": "chat", "payload": payload])))
+        XCTAssertEqual(store.sidebarMessage(for: stale).text, "Live reply")
+        XCTAssertNotEqual(store.sidebarMessage(for: try row("other")).text, "Live reply")
+    }
+
     func testLegacyPinsAndHidesDecodeWithoutLoss() throws {
         let prefs = try JSONDecoder().decode(SidebarPreferences.self, from: Data("{\"hiddenKeys\":[\"agent:main:hidden\"],\"pinnedKeys\":[\"agent:main:kept\"]}".utf8))
         XCTAssertTrue(prefs.chat("agent:main:hidden").hidden)
