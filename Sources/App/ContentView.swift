@@ -1091,17 +1091,14 @@ struct WorkspaceRail: View {
                             }
                             #else
                             .simultaneousGesture(
-                                LongPressGesture(minimumDuration: 0.45, maximumDistance: 8)
-                                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("pin-rail")))
-                                    .onChanged { phase in
-                                        if case let .second(true, drag) = phase {
-                                            movingPin = (row.key, drag?.translation.height ?? 0)
-                                        }
+                                // A primary-button drag moves the pin; scroll-wheel events
+                                // (including two-finger scrolling) stay with the ScrollView.
+                                DragGesture(minimumDistance: 5, coordinateSpace: .named("pin-rail"))
+                                    .onChanged { drag in
+                                        movingPin = (row.key, drag.translation.height)
                                     }
-                                    .onEnded { phase in
-                                        if case let .second(true, drag) = phase {
-                                            finishPin(row, at: drag?.location.y ?? 0, displacement: drag?.translation.height ?? 0, pins: pinned)
-                                        } else { movingPin = nil }
+                                    .onEnded { drag in
+                                        finishPin(row, at: drag.location.y, displacement: drag.translation.height, pins: pinned)
                                     })
                             #endif
                     }
