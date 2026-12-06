@@ -50,7 +50,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     @State private var iconPhotoKey: String?
     @State private var iconSource: ChatIconSource?
     #if os(macOS)
-    /// The row under the pointer; its "…" button shows only then (or when selected).
+    @State private var pinHitTargets = MacPinHitTargets()
     #endif
     @State private var managing = false
     @State private var renaming: SessionRow?
@@ -248,12 +248,27 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         } else {
             if !pinned.isEmpty {
                 Section("Pinned") {
+                    #if os(macOS)
+                    ForEach(pinned) { row in
+                        let content = chatRow(row, state: states[SessionKeyMatcher.canonical(row.key)])
+                        if query.isEmpty && workFilter == .all {
+                            content.modifier(MacPinnedRowDrag(key: row.key, targets: pinHitTargets) { target in
+                                guard let from = pinned.firstIndex(where: { $0.key == row.key }),
+                                      let to = pinned.firstIndex(where: { $0.key == target }) else { return }
+                                withAnimation { store.movePinnedChat(row.key, by: to - from) }
+                            })
+                        } else {
+                            content
+                        }
+                    }
+                    #else
                     ForEach(pinned) { chatRow($0, state: states[SessionKeyMatcher.canonical($0.key)]) }
                         .onMove(perform: query.isEmpty && workFilter == .all ? { offsets, destination in
                             guard offsets.count == 1, let from = offsets.first else { return }
                             let to = destination > from ? destination - 1 : destination
                             store.movePinnedChat(pinned[from].key, by: to - from)
                         } : nil)
+                    #endif
                 }
             }
             if !other.isEmpty {
@@ -383,6 +398,36 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         Button("Hide", systemImage: "eye.slash") { store.cleanupPersonalChat(row.key, archive: false) }
     }
 }
+
+#if os(macOS)
+/// Native list rows have separate hosting views. Keep their unshifted hit targets
+/// without publishing scroll geometry or pointer movement to the entire sidebar.
+private final class MacPinHitTargets {
+    var frames: [String: CGRect] = [:]
+}
+
+private struct MacPinnedRowDrag: ViewModifier {
+    let key: String
+    let targets: MacPinHitTargets
+    let move: (String) -> Void
+    @GestureState private var offset: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .offset(y: offset)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                targets.frames[key] = frame
+            }
+            .onDisappear { targets.frames.removeValue(forKey: key) }
+            .simultaneousGesture(DragGesture(minimumDistance: 5, coordinateSpace: .global)
+                .updating($offset) { drag, state, _ in state = drag.translation.height }
+                .onEnded { drag in
+                    if let target = targets.frames.first(where: { $0.value.insetBy(dx: 0, dy: -2).contains(drag.location) }),
+                       target.key != key { move(target.key) }
+                })
+    }
+}
+#endif
 
 struct ManagePersonalChatsView: View {
     let store: ChatStore
