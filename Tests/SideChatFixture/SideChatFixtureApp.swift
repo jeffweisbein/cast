@@ -123,6 +123,13 @@ struct SideChatFixtureRoot: View {
             }
         }
         .onChange(of: store.detailNavigationRequest) { _, _ in preferredCompactColumn = .detail }
+        // Reproduce a shared inspector still presented without its side-chat payload.
+        .onChange(of: store.selectedSessionKey) { _, key in
+            if key != nil, ProcessInfo.processInfo.arguments.contains("--orphan-inspector") {
+                precondition(store.sideChat == nil)
+                store.isSideChatPresented = true
+            }
+        }
         #if os(iOS)
         .onChange(of: preferredCompactColumn) { _, column in if column == .sidebar { store.selectFromSidebar(nil) } }
         #endif

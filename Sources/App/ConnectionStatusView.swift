@@ -7,7 +7,7 @@ struct ConnectionStatusView: View {
     @State private var expanded = false
     @State private var showingDetails = false
     private var unconfirmed: Int {
-        store.messages.filter { $0.localDeliveryState == .pending || $0.localDeliveryState == .uncertain || $0.localDeliveryState == .failed }.count
+        store.unconfirmedMessageCount
     }
     private var connected: Bool { if case .connected = store.connectionState { return true }; return false }
     var body: some View {

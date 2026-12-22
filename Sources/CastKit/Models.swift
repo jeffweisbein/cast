@@ -8,6 +8,13 @@ public struct SessionRow: Codable, Identifiable, Sendable, Equatable {
     public var id: String { self.key }
     public let key: String
     public let sessionId: String?
+    public var iconScope: String {
+        if let category = ProjectSidebar.normalizedName(category) { return "project:" + category }
+        if let projectId, !projectId.isEmpty { return "repository:" + projectId }
+        return "chat:" + SessionKeyMatcher.canonical(key)
+    }
+    public var hasIconProject: Bool { !iconScope.hasPrefix("chat:") }
+    public var projectId: String?
     public var category: String?
     public let archived: Bool?
     public let isBackground: Bool?
@@ -66,12 +73,14 @@ public struct SessionRow: Codable, Identifiable, Sendable, Equatable {
         lastReadAt: Double? = nil,
         sessionId: String? = nil,
         category: String? = nil,
+        projectId: String? = nil,
         archived: Bool? = nil,
         isBackground: Bool? = nil,
         lastInteractionAt: Double? = nil)
     {
         self.key = key
         self.sessionId = sessionId
+        self.projectId = projectId
         self.category = ProjectSidebar.normalizedName(category)
         self.archived = archived
         self.isBackground = isBackground
@@ -162,12 +171,12 @@ public struct SessionRow: Codable, Identifiable, Sendable, Equatable {
             modelInfo: self.modelInfo,
             totalTokensFresh: self.totalTokensFresh,
             estimatedCostUsd: self.estimatedCostUsd,
-            lastReadAt: self.lastReadAt, sessionId: self.sessionId, category: self.category,
+            lastReadAt: self.lastReadAt, sessionId: self.sessionId, category: self.category, projectId: self.projectId,
             archived: self.archived, isBackground: self.isBackground, lastInteractionAt: self.lastInteractionAt)
     }
 
     enum CodingKeys: String, CodingKey {
-        case sessionId, category, archived, isBackground, lastInteractionAt
+        case sessionId, category, projectId, archived, isBackground, lastInteractionAt
         case key, kind, displayName, derivedTitle, lastMessagePreview, channel, updatedAt
         case unread, lastReadAt, pinned, hasActiveRun, model, modelInfo, status, abortedLastRun, spawnedBy, label, subagentRole
         case inputTokens, outputTokens, totalTokens, contextTokens, totalTokensFresh, estimatedCostUsd
@@ -204,6 +213,7 @@ public struct SessionRow: Codable, Identifiable, Sendable, Equatable {
             lastReadAt: (try? container.decodeIfPresent(Double.self, forKey: .lastReadAt)) ?? nil,
             sessionId: (try? container.decodeIfPresent(String.self, forKey: .sessionId)) ?? nil,
             category: (try? container.decodeIfPresent(String.self, forKey: .category)) ?? nil,
+            projectId: try? container.decode(String.self, forKey: .projectId),
             archived: (try? container.decodeIfPresent(Bool.self, forKey: .archived)) ?? nil,
             isBackground: (try? container.decodeIfPresent(Bool.self, forKey: .isBackground)) ?? nil,
             lastInteractionAt: (try? container.decodeIfPresent(Double.self, forKey: .lastInteractionAt)) ?? nil)

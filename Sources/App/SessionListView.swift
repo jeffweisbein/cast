@@ -47,6 +47,22 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         self.navigationFooter = navigationFooter()
     }
 
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var visibleChatKeys: Set<String> = []
+    private var activePreviewKeys: [String] {
+        guard scenePhase == .active, case .connected = store.connectionState else { return [] }
+        return visibleChatKeys.sorted()
+    }
+    #endif
+
+    @State private var iconProject: String?
+    @State private var iconWorkspace = ""
+    private var projectSaver: ((Data) throws -> Void)? {
+        guard let iconProject else { return nil }
+        let workspace = iconWorkspace
+        return { store.setProjectIcon(try ChatArtwork.compactProjectIcon($0), project: iconProject, workspace: workspace) }
+    }
     @State private var iconPhotoKey: String?
     @State private var iconSource: ChatIconSource?
     #if os(macOS)
@@ -64,7 +80,11 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
 
     private var selection: Binding<String?> {
         Binding(get: { store.isSideChatPresented ? store.sideChat?.sessionKey : store.selectedSessionKey },
-                set: { store.selectFromSidebar($0) })
+                set: { key in
+                    // List can clear selection when its rows are refreshed. The
+                    // compact split view owns Back, not the list's transient nil.
+                    if let key { store.selectFromSidebar(key) }
+                })
     }
     private var rows: [SessionRow] {
         store.personalChats.filter { query.isEmpty || store.chatTitle($0).localizedCaseInsensitiveContains(query) }
@@ -100,7 +120,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
             store.dismissChatCleanup()
         }
-        .modifier(ChatIconPicker(iconKey: iconPhotoKey, source: $iconSource))
+        .modifier(ChatIconPicker(iconKey: iconPhotoKey, source: $iconSource, save: projectSaver))
         .sheet(isPresented: $managing) { ManagePersonalChatsView(store: store) }
         #if os(iOS)
         // The Mac presents New chat from the window (WorkspaceContentView) so it also opens
@@ -132,6 +152,16 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                 manageButton.sidebarChromeRow()
                 if shortHeight { navigationHeader.sidebarChromeRow() }
                 navigationFooter.sidebarChromeRow()
+            }
+            .task(id: activePreviewKeys) {
+                let keys = activePreviewKeys
+                guard !keys.isEmpty else { return }
+                // Coalesce rows appearing together and cancel work while scrolling or suspended.
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                while !Task.isCancelled {
+                    await store.refreshVisibleSidebar(keys)
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                }
             }
             .listStyle(.sidebar)
             .contentMargins(.top, shortHeight ? 0 : nil, for: .scrollContent)
@@ -292,7 +322,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
     }
 
     @ViewBuilder private var notices: some View {
-        if let notice = store.chatSidebarSyncNotice { Text(notice).font(.caption).foregroundStyle(.secondary).padding(10) }
+        if let notice = store.chatSidebarSyncNotice { VStack(alignment: .leading) { Text(notice); Button("Refresh") { Task { await store.syncChatSidebar() } } }.font(.caption).padding(10) }
         if let update = store.updateNotice { Text(update).font(.caption).foregroundStyle(.secondary).padding(10) }
         if let notice = store.sessionsSyncNotice {
             HStack {
@@ -327,6 +357,8 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         RowHoverReveal { hovering in self.chatRowContent(row, state: state, hovering: hovering) }
         #else
         self.chatRowContent(row, state: state, hovering: false)
+            .onAppear { visibleChatKeys.insert(row.key) }
+            .onDisappear { visibleChatKeys.remove(row.key) }
         #endif
     }
 
@@ -340,7 +372,7 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
                     updated: latest.date,
                     unread: store.unreadCount(for: row.key) > 0 || row.isUnread,
                     state: state,
-                    artwork: ChatListArtwork(workspace: store.profile.id, row: row, title: store.chatTitle(row)))
+                    artwork: ChatListArtwork(workspace: store.profile.id, row: row, title: store.chatTitle(row), projectIcon: store.projectIcon(row.iconScope)))
             }.buttonStyle(.plain).accessibilityIdentifier("personal-chat-" + row.key)
             Menu { actions(row) } label: {
                 #if os(macOS)
@@ -386,9 +418,11 @@ struct SessionListView<NavigationHeader: View, NavigationFooter: View>: View {
         }
         // Same icon choices as a rail pin (Files, Photos, automatic), from one shared helper.
         let iconKey = ChatArtwork.key(workspace: store.profile.id, session: row.key)
-        Menu("Chat icon", systemImage: "photo.on.rectangle") {
-            ChatIconMenuItems(iconKey: iconKey) { source in
+        Menu(row.hasIconProject ? "Project icon" : "Chat icon", systemImage: "photo.on.rectangle") {
+            ChatIconMenuItems(store: store, scope: row.iconScope, iconKey: iconKey) { source in
                 iconPhotoKey = iconKey
+                iconProject = row.iconScope
+                iconWorkspace = store.profile.id
                 iconSource = source
             }
         }
@@ -475,7 +509,7 @@ struct ManagePersonalChatsView: View {
                     }.padding(.vertical, 4)
                 }
                 if let restoreError { Text(restoreError).font(.callout).foregroundStyle(.red).padding(.horizontal) }
-                if let notice = store.chatSidebarSyncNotice { Text(notice).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
+                if let notice = store.chatSidebarSyncNotice { VStack(alignment: .leading) { Text(notice); Button("Refresh") { Task { await store.syncChatSidebar() } } }.font(.caption).padding(.horizontal) }
                 Picker("Automatically archive inactive side chats", selection: Binding(get: { store.sideChatAutoArchiveDays }, set: { store.setSideChatAutoArchiveDays($0) })) {
                     Text("Never").tag(0); Text("After 30 days").tag(30); Text("After 60 days").tag(60); Text("After 90 days").tag(90)
                 }.font(.caption).padding(.horizontal)

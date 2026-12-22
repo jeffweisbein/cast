@@ -118,6 +118,7 @@ public actor GatewayClient {
     }
 
     public func shutdown() {
+        guard self.shouldRun else { return }
         self.shouldRun = false
         self.connected = false
         self.keepaliveTask?.cancel()
@@ -137,8 +138,7 @@ public actor GatewayClient {
     // MARK: - Connect
 
     public func start() {
-        self.shouldRun = true
-        guard self.reconnectTask == nil, !self.connected else { return }
+        guard self.shouldRun, self.reconnectTask == nil, !self.connected else { return }
         self.reconnectTask = Task { [weak self] in
             await self?.runConnectionLoop()
         }
@@ -181,6 +181,9 @@ public actor GatewayClient {
     }
 
     public func connect() async throws {
+        // A queued RPC may outlive its owner. Foundation raises an Objective-C
+        // exception (not a Swift error) for new tasks on an invalidated session.
+        guard self.shouldRun else { throw GatewayTimeoutError(context: "shutdown") }
         if self.connected, self.task?.state == .running { return }
         if self.isConnecting {
             try await withCheckedThrowingContinuation { continuation in
@@ -205,12 +208,14 @@ public actor GatewayClient {
                 onTimeout: { task.cancel(with: .goingAway, reason: nil) }) {
                     try await self.waitForChallenge(task: task)
                 }
+            guard self.shouldRun else { throw GatewayTimeoutError(context: "shutdown") }
             let helloPayload = try await self.withTimeout(
                 seconds: 12,
                 context: "connect",
                 onTimeout: { task.cancel(with: .goingAway, reason: nil) }) {
                     try await self.performConnect(task: task, nonce: nonce)
                 }
+            guard self.shouldRun else { throw GatewayTimeoutError(context: "shutdown") }
             self.uploadMethods = Set(helloPayload["features"]?["methods"]?.arrayValue?.compactMap(\.stringValue) ?? [])
             let mainSessionKey = helloPayload["snapshot"]?["sessionDefaults"]?["mainSessionKey"]?.stringValue
             if let tick = helloPayload["policy"]?["tickIntervalMs"]?.doubleValue,
@@ -238,6 +243,7 @@ public actor GatewayClient {
             self.onState(.connected(mainSessionKey: mainSessionKey))
             self.resumeConnectionWaiters(with: .success(()))
         } catch {
+            guard self.shouldRun else { throw GatewayTimeoutError(context: "shutdown") }
             self.connected = false
             self.task?.cancel(with: .goingAway, reason: nil)
             if let requestError = error as? GatewayRequestError, requestError.code == "PAIRING_REQUIRED" {
@@ -677,6 +683,13 @@ public actor GatewayClient {
 
     /// Recursively wraps loosely-typed dictionaries into AnyCodable for encoding.
     static func jsonValue(_ value: Any?) -> AnyCodable {
+        if value is NSNull { return AnyCodable(nil) }
+        // JSONSerialization bridges both JSON numbers and booleans to NSNumber.
+        // Swift's conditional Bool cast also accepts numeric zero and one.
+        if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            if CFNumberIsFloatType(n) { return AnyCodable(n.doubleValue) }
+            return AnyCodable(n.intValue)
+        }
         switch value {
         case let dict as [String: Any?]:
             return AnyCodable(dict.mapValues { jsonValue($0) })

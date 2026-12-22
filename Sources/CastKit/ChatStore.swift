@@ -6,7 +6,7 @@ import SwiftUI
 
 /// An optimistic local user bubble awaiting its gateway echo. `sentText` is the exact
 /// `message` param sent over chat.send, which is what the echo carries back.
-struct PendingEcho: Sendable {
+struct PendingEcho: Sendable, Equatable {
     let id: String
     let sentText: String
 }
@@ -163,6 +163,10 @@ struct HistoryRefreshCoordinator: Sendable, Equatable {
         return true
     }
 
+    mutating func requestFollowUp(key: String) {
+        if self.inFlightKeys.contains(key) { self.pendingKeys.insert(key) }
+    }
+
     mutating func finish(key: String) -> Bool {
         self.inFlightKeys.remove(key)
         return self.pendingKeys.remove(key) != nil
@@ -236,6 +240,20 @@ struct TranscriptRenderSnapshot: Sendable {
     let items: [TranscriptItem]
     let showsAgentWork: Bool
     let builder: IncrementalTranscriptBuilder?
+    var answerPrefix: AnswerTranscriptPrefix? = nil
+
+    static func prepare(_ rows: [ChatMessage], showsAgentWork: Bool) -> Self {
+        guard showsAgentWork else {
+            var prefix = AnswerTranscriptPrefix()
+            let items = prefix.render(rows)
+            return Self(items: items, showsAgentWork: false, builder: nil, answerPrefix: prefix)
+        }
+        var builder = IncrementalTranscriptBuilder()
+        builder.append(contentsOf: rows)
+        var items: [TranscriptItem] = []
+        builder.materialize(into: &items)
+        return Self(items: items, showsAgentWork: true, builder: builder)
+    }
 }
 
 /// Bounded most-recently-used cache of in-memory transcripts and prepared display rows.
@@ -398,6 +416,10 @@ public final class ChatStore {
     public private(set) var savingModelKeys: Set<String> = []
     public private(set) var agentIdentity: AgentIdentity?
 
+    // The status view reads this several times per body, including on keystrokes.
+    // Maintain it at the transcript boundary instead of filtering history in SwiftUI.
+    private(set) var unconfirmedMessageCount = 0
+
     @ObservationIgnored private var messagesStorage: [ChatMessage] = []
     public private(set) var messages: [ChatMessage] {
         get {
@@ -405,15 +427,28 @@ public final class ChatStore {
             return self.messagesStorage
         }
         set {
+            if newValue.count < self.messagesStorage.count { self.transcriptWriteIsAppendOnly = false }
+            let start = self.transcriptWriteIsAppendOnly ? self.messagesStorage.count : 0
+            var count = self.transcriptWriteIsAppendOnly ? self.unconfirmedMessageCount : 0
+            for i in start..<newValue.count {
+                switch newValue[i].localDeliveryState {
+                case .pending, .uncertain, .failed: count += 1
+                default: break
+                }
+            }
+            if count != self.unconfirmedMessageCount { self.unconfirmedMessageCount = count }
             self.withMutation(keyPath: \.messages) { self.messagesStorage = newValue }
             // Only a tail-only write leaves the incremental builder's consumed prefix
             // intact. Anything else — a history reconcile, a session switch, an in-place
             // delivery-state edit — can rewrite rows the builder already folded into a
             // group, so its state is dropped and the next read rebuilds from scratch.
+            self.openTurn.removeAll(keepingCapacity: true)
             if self.transcriptWriteIsAppendOnly {
                 self.transcriptWriteIsAppendOnly = false
             } else {
+                self.closedTurns.removeAll(keepingCapacity: true)
                 self.transcriptBuilder = nil
+                self.answerPrefix = nil
             }
             self.transcriptCacheIsStale = true
             self.transcriptRevision &+= 1
@@ -486,6 +521,7 @@ public final class ChatStore {
     /// Updated by the workspace scene, not by a socket event or selected-session cache.
     public var isNotificationContextVisible = true
     public var isSelectedConversationVisible: Bool { self.isNotificationContextVisible && !self.projectOverviewPresented }
+    public private(set) var supportedPushRelay = false
     public private(set) var remotePushEnabled = false
     public private(set) var remotePushReady = false
     public private(set) var remotePushManagedElsewhere = false
@@ -542,6 +578,33 @@ public final class ChatStore {
         }
     }
 
+    // Local navigation is deliberately not part of synced sidebar preferences.
+    // The containing directory is scoped to both workspace ID and gateway URL.
+    private var lastChatStore: AtomicJSONLedgerStore<String> {
+        AtomicJSONLedgerStore(fileURL: self.sidebarPreferencesStore.fileURL
+            .deletingLastPathComponent().appendingPathComponent("last-chat.json"), ownerOnly: true)
+    }
+    @ObservationIgnored private var didConsiderLastChat = false
+
+    /// Called only by the visible workspace, never for background subscriptions.
+    func restoreLastChatIfNeeded() {
+        guard !self.didConsiderLastChat else { return }
+        self.didConsiderLastChat = true
+        guard self.selectedSessionKey == nil, !self.projectOverviewPresented, !self.chatSidebarAccountMismatch,
+              let key = try? self.lastChatStore.load(defaultValue: ""), !key.isEmpty,
+              !self.isChatArchived(key), !self.isSessionHidden(key),
+              !SavedSideChat.isSideChatKey(key),
+              !self.sessions.contains(where: { $0.key == key && $0.archived == true })
+        else { return }
+        self.selectedSessionKey = key
+    }
+
+    func forgetLastChat() {
+        self.didConsiderLastChat = true
+        self.selectedSessionKey = nil
+        try? self.lastChatStore.save("")
+    }
+
     @ObservationIgnored private var selectedSessionKeyStorage: String?
     public var selectedSessionKey: String? {
         get {
@@ -555,6 +618,9 @@ public final class ChatStore {
                 self.isSideChatPresented = false
             }
             let wasOverview = self.projectOverviewPresented
+            if oldValue != newValue || wasOverview {
+                try? self.lastChatStore.save(self.chatSidebarAccountMismatch ? "" : (newValue ?? ""))
+            }
             self.withMutation(keyPath: \.selectedSessionKey) { self.selectedSessionKeyStorage = newValue }
             if let newValue {
                 self.selectedProjectName = self.projectName(for: newValue)
@@ -618,6 +684,32 @@ public final class ChatStore {
             if isResultReviewPresented { isResultReviewPresented = false }
         }
     }
+
+    // Every assistant group in one turn shares its index (including negative lookups).
+    // Only the open turn can change on append. Replacements and switches clear both.
+    @ObservationIgnored private var closedTurns: [String: ReplyActivityIndex] = [:]
+    @ObservationIgnored private var openTurn: [String: ReplyActivityIndex] = [:]
+
+    func displayedTurn(containing id: String) -> ReplyActivityIndex {
+        let rows = self.messages
+        if let cached = self.openTurn[id] ?? self.closedTurns[id] { return cached }
+        guard let range = ReplyActivityIndex.turnRange(containing: id, in: rows) else { return .empty }
+        let turn = ReplyActivityIndex.build(from: Array(rows[range]))
+        for i in range where rows[i].role == "assistant" {
+            if range.upperBound == rows.endIndex {
+                self.openTurn[rows[i].id] = turn
+            } else {
+                self.closedTurns[rows[i].id] = turn
+            }
+        }
+        return turn
+    }
+
+    func activityForGroup(_ group: [ChatMessage]) -> ReplyActivity? {
+        guard let last = group.last else { return nil }
+        return self.displayedTurn(containing: last.id).activity(inGroupMessageIDs: group.lazy.map(\.id))
+    }
+
     @ObservationIgnored private var replyActivityCache: (revision: Int, index: ReplyActivityIndex)?
     /// Reply-anchored tool activity for the loaded transcript, rebuilt once per transcript
     /// revision rather than per rendered row.
@@ -1094,11 +1186,9 @@ public final class ChatStore {
     private var transcriptCacheShowsAgentWork: Bool?
     @ObservationIgnored
     private var transcriptCacheIsStale = true
-    /// Retained across appends so a new message costs its own work instead of a full
-    /// re-walk. Only ever holds the `showAgentWork: true` shape; `false` is a whole-history
-    /// filter and cannot be extended incrementally. Nil means "rebuild from scratch".
-    @ObservationIgnored
-    private var transcriptBuilder: IncrementalTranscriptBuilder?
+    /// Only the current display mode retains its append checkpoint.
+    @ObservationIgnored private var transcriptBuilder: IncrementalTranscriptBuilder?
+    @ObservationIgnored private var answerPrefix: AnswerTranscriptPrefix?
     /// Set for the duration of a `messages` write that only appends to the tail, so the
     /// setter can tell an append from a rewrite. See `appendingToTranscript`.
     @ObservationIgnored
@@ -1253,11 +1343,69 @@ public final class ChatStore {
     }
     private var sidebarMessages: [String: SidebarMessage] = [:]
 
+    private struct SidebarCatchup: Equatable {
+        let sessionID: String?
+        let indexedText: String?
+        let localMessage: SidebarMessage?
+        let text: String
+    }
+    private var sidebarCatchup: [String: SidebarCatchup] = [:]
+
+    // A foreground phone may have missed every live event for unopened chats. The
+    // preview RPC reads their transcript tails in a batch without selecting or marking them read.
+    func refreshVisibleSidebar(_ keys: [String]) async {
+        guard let client, gatewayMethods.contains("sessions.preview") else { return }
+        await refreshVisibleSidebar(keys) { batch in
+            try await client.request(method: "sessions.preview", params: ["keys": batch, "limit": 8])
+        }
+    }
+
+    func refreshVisibleSidebar(_ keys: [String], request: ([String]) async throws -> Data) async {
+        struct Response: Decodable {
+            struct Preview: Decodable {
+                struct Item: Decodable { let role: String; let text: String }
+                let key: String
+                let status: String
+                let items: [Item]?
+            }
+            let previews: [Preview]
+        }
+        let generation = clientGeneration
+        let wanted = Set(keys)
+        let visible = personalChats.filter { wanted.contains($0.key) }
+        for start in stride(from: 0, to: visible.count, by: 8) {
+            let batch = visible[start..<min(start + 8, visible.count)]
+            let baseline = sidebarMessages
+            guard !Task.isCancelled, generation == clientGeneration,
+                  let data = try? await request(batch.map(\.key)),
+                  let response = try? decoder.decode(Response.self, from: data),
+                  !Task.isCancelled, generation == clientGeneration else { return }
+            for preview in response.previews where preview.status == "ok" {
+                let key = SessionKeyMatcher.canonical(preview.key)
+                guard let row = batch.first(where: { SessionKeyMatcher.matches($0.key, key) }),
+                      sidebarMessages[key] == baseline[key],
+                      let text = preview.items?.reversed().compactMap({ item -> String? in
+                          guard item.role == "assistant" || item.role == "user" else { return nil }
+                          let raw = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                          guard raw != "NO_REPLY", raw != "HEARTBEAT_OK" else { return nil }
+                          return SidebarGrouper.cleanPreview(String(raw.prefix(180)))
+                      }).first else { continue }
+                let next = SidebarCatchup(sessionID: row.sessionId, indexedText: row.lastMessagePreview,
+                                          localMessage: baseline[key], text: text)
+                if sidebarCatchup[key] != next { sidebarCatchup[key] = next }
+            }
+        }
+    }
+
     func sidebarMessage(for row: SessionRow) -> (text: String?, date: Date?) {
         let key = SessionKeyMatcher.canonical(row.key)
         if let stream = streamingSidebarMessage, stream.key == key,
            SessionKeyMatcher.matches(selectedSessionKey, key) {
             return (stream.text, stream.date)
+        }
+        if let caught = sidebarCatchup[key], caught.sessionID == row.sessionId,
+           caught.indexedText == row.lastMessagePreview, caught.localMessage == sidebarMessages[key] {
+            return (caught.text, row.updatedDate ?? caught.localMessage.map { Date(timeIntervalSince1970: $0.timestamp / 1000) })
         }
         if let message = sidebarMessages[key],
            message.sessionID == row.sessionId,
@@ -1445,6 +1593,61 @@ public final class ChatStore {
         return key
     }
 
+    static let projectIconPrefix = "cast.project.icon.v1."
+    static func projectIconKey(_ project: String) -> String {
+        let digest = SHA256.hash(data: Data(project.precomposedStringWithCanonicalMapping.utf8))
+        return projectIconPrefix + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func projectIcon(_ category: String?) -> Data? {
+        guard !chatSidebarAccountMismatch, let category else { return nil }
+        return sidebarPreferences.projectIcons?[category]
+    }
+
+    public func setProjectIcon(_ data: Data, project: String, workspace: String) {
+        guard profile.id == workspace, !chatSidebarAccountMismatch, !project.isEmpty, data.count <= 3000 else { return }
+        var preferences = sidebarPreferences
+        if preferences.projectIcons == nil { preferences.projectIcons = [:] }
+        if preferences.pendingProjectIcons == nil { preferences.pendingProjectIcons = [:] }
+        preferences.projectIcons?[project] = data.isEmpty ? nil : data
+        preferences.pendingProjectIcons?[project] = data
+        guard saveSidebarPreferences(preferences) else { return }
+        Task { await syncChatSidebar() }
+    }
+
+    private func syncProjectIcons(request: (String, [String: Any?]) async throws -> Data,
+                                  current: () -> Bool) async throws {
+        let projects = Set(sidebarProjects.map { "project:" + $0.name }).union(personalChats.map(\.iconScope)).union(projectInventoryRows.filter { $0.hasIconProject }.map(\.iconScope)).union(sidebarPreferences.pendingProjectIcons?.keys.map { $0 } ?? [])
+        let names = projects.sorted()
+        for start in stride(from: 0, to: names.count, by: 32) {
+            let batch = names[start..<min(start + 32, names.count)]
+            let keys = batch.map(Self.projectIconKey)
+            let data = try await request("users.prefs.get", ["keys": keys])
+            guard current() else { return }
+            let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard result?["status"] as? String == "ok", let remote = result?["entries"] as? [String: Any] else { throw ProjectSidebarError.invalidResponse }
+            var prefs = sidebarPreferences
+            if prefs.projectIcons == nil { prefs.projectIcons = [:] }
+            for (name, key) in zip(batch, keys) {
+                if let pending = prefs.pendingProjectIcons?[name] {
+                    let value: Any = pending.isEmpty ? NSNull() as Any : pending.base64EncodedString() as Any
+                    let response = try await request("users.prefs.set", ["entries": [key: value], "expectedEntries": [key: remote[key] ?? NSNull()]])
+                    guard current() else { return }
+                    let result = try JSONSerialization.jsonObject(with: response) as? [String: Any]
+                    guard result?["status"] as? String == "ok" else { throw ProjectSidebarError.invalidResponse }
+                    prefs = sidebarPreferences
+                    if prefs.pendingProjectIcons?[name] == pending { prefs.pendingProjectIcons?.removeValue(forKey: name) }
+                } else if let value = remote[key] {
+                    guard let string = value as? String, let icon = Data(base64Encoded: string), !icon.isEmpty, icon.count <= 3000 else { throw ProjectSidebarError.invalidResponse }
+                    prefs.projectIcons?[name] = icon
+                } else {
+                    prefs.projectIcons?.removeValue(forKey: name)
+                }
+                guard saveSidebarPreferences(prefs) else { throw ProjectSidebarError.unavailable }
+            }
+        }
+    }
+
     public func syncChatSidebar() async {
         guard sidebarPreferencesWritable else { chatSidebarSyncNotice = "Saved chat organization could not be read. Its original file has been preserved."; return }
         guard let client, case .connected = connectionState else { return }
@@ -1475,8 +1678,9 @@ public final class ChatStore {
                 throw GatewayTimeoutError(context: "Durable account unavailable")
             }
             guard sidebarPreferences.syncAccount == nil || sidebarPreferences.syncAccount == account else {
-                sidebarMessages.removeAll()
+                sidebarMessages.removeAll(); sidebarCatchup.removeAll()
                 chatSidebarAccountMismatch = true
+                self.forgetLastChat()
                 chatSidebarSyncRequested = false
                 chatSidebarSyncNotice = "This workspace is signed into a different account. Reconnect the original account or add a separate workspace; its saved chat list has not been overwritten."
                 return
@@ -1501,7 +1705,11 @@ public final class ChatStore {
                 } else { remote = [:] }
                 let pending = sidebarPreferences.pendingChats ?? [:]
                 let merged = sidebarPreferences.mergedChats(remote)
-                if merged != remote {
+                let legacyRanks = (raw as? [String: [String: Any]])?.values.contains {
+                    guard let rank = $0["rank"] as? NSNumber else { return false }
+                    return CFGetTypeID(rank) == CFBooleanGetTypeID()
+                } ?? false
+                if merged != remote || legacyRanks {
                     let encoded = try JSONEncoder().encode(merged)
                     guard encoded.count <= 4096 else {
                         var received = sidebarPreferences
@@ -1526,7 +1734,12 @@ public final class ChatStore {
                 guard saveSidebarPreferences(preferences) else { return }
                 chatSidebarSyncNotice = nil
                 if let key = selected, key == selectedSessionKey, !wasRemoved, isChatArchived(key) || isSessionHidden(key) { selectedSessionKey = nil }
-                if (preferences.pendingChats ?? [:]).isEmpty && !chatSidebarSyncRequested { return }
+                if (preferences.pendingChats ?? [:]).isEmpty && !chatSidebarSyncRequested {
+                    try await syncProjectIcons(request: request, current: current)
+                    guard current() else { return }
+                    if !(sidebarPreferences.pendingProjectIcons ?? [:]).isEmpty { chatSidebarSyncRequested = true }
+                    return
+                }
             }
             chatSidebarSyncNotice = "Chat organization has pending changes. Refresh to retry syncing."
         } catch {
@@ -1616,6 +1829,7 @@ public final class ChatStore {
         self.selectedProjectName = ProjectSidebar.normalizedName(name)
         self.sidebarFilter = .all
         self.projectOverviewPresented = true
+        try? self.lastChatStore.save("")
         // Deliberately retain selectedSessionKey, its transcript, attachments and draft.
     }
 
@@ -1880,8 +2094,8 @@ public final class ChatStore {
     /// Invalidation alone was not enough: a streamed reply appends one row, and rebuilding
     /// the cache still re-walked the entire history for it. When the previous write only
     /// appended, the retained `IncrementalTranscriptBuilder` is extended with just the new
-    /// messages instead. Full replacements and reconciles still rebuild, and so does
-    /// `showAgentWork: false`, whose `answers(from:)` filter is a whole-history decision.
+    /// messages instead. Answers-only mode reprocesses the unfinished turn.
+    /// Full replacements and reconciles invalidate both checkpoints.
     public func transcriptItems(showAgentWork: Bool) -> [TranscriptItem] {
         if !self.transcriptCacheIsStale, self.transcriptCacheShowsAgentWork == showAgentWork {
             return self.transcriptCache
@@ -1890,11 +2104,10 @@ public final class ChatStore {
         // Whether this build re-walked the transcript or only extended it is the single
         // thing worth knowing when the main thread stalls here, so it is what the interval
         // records — `processed_messages` is the work actually done, not the history size.
-        let extendable = showAgentWork
-            && self.transcriptBuilder.map { $0.consumedMessageCount <= messages.count } == true
-        let processed = extendable
-            ? messages.count - (self.transcriptBuilder?.consumedMessageCount ?? 0)
-            : messages.count
+        let prefixCount = showAgentWork
+            ? self.transcriptBuilder?.consumedMessageCount : self.answerPrefix?.sourceCount
+        let extendable = prefixCount.map { $0 <= messages.count } == true
+        let processed = messages.count - (extendable ? (prefixCount ?? 0) : 0)
         let performanceInterval = CastPerformanceDiagnostics.begin(
             .transcriptCache,
             metadata: "mode=\(extendable ? "append" : "rebuild") "
@@ -1908,22 +2121,22 @@ public final class ChatStore {
                     + "updated_items=\(updatedItemCount)")
         }
 
-        if extendable, var builder = self.transcriptBuilder {
+        if showAgentWork, extendable, var builder = self.transcriptBuilder {
             builder.append(contentsOf: messages[builder.consumedMessageCount...])
             updatedItemCount = builder.materialize(into: &self.transcriptCache)
             self.transcriptBuilder = builder
         } else if showAgentWork {
+            self.answerPrefix = nil
             var builder = IncrementalTranscriptBuilder()
             builder.append(contentsOf: messages)
             self.transcriptCache = []
             updatedItemCount = builder.materialize(into: &self.transcriptCache)
             self.transcriptBuilder = builder
         } else {
-            // `answers(from:)` decides what to keep by looking across the whole history, so
-            // this shape can only ever be rebuilt. Drop the builder rather than let a stale
-            // one be mistaken for an extendable prefix when the toggle flips back.
             self.transcriptBuilder = nil
-            self.transcriptCache = TranscriptBuilder.items(from: messages, showAgentWork: false)
+            var prefix = (extendable ? self.answerPrefix : nil) ?? AnswerTranscriptPrefix()
+            self.transcriptCache = prefix.render(messages)
+            self.answerPrefix = prefix
             updatedItemCount = self.transcriptCache.count
         }
         self.transcriptCacheShowsAgentWork = showAgentWork
@@ -2056,7 +2269,7 @@ public final class ChatStore {
             self.lastProjectCatalogRefresh = nil
             self.sessions = []
             self.operationSessions = [:]
-            self.sidebarMessages.removeAll()
+            self.sidebarMessages.removeAll(); sidebarCatchup.removeAll()
             self.sideChat = nil
             for task in sendTasks.values { task.cancel() }
             attachmentDrafts.values.flatMap { $0 }.forEach { $0.removeOwnedFile() }; unselectedAttachments.forEach { $0.removeOwnedFile() }
@@ -2088,6 +2301,7 @@ public final class ChatStore {
             recordApproval(activity.approval, state: .uncertain, detail: "Connection changed before confirmation. Refresh status before deciding again.")
         }
         self.clientGeneration &+= 1
+        self.cancelHistoryBackfill()
         let previous = self.client
         self.client = nil
         self.subscribedSessionKeys.removeAll()
@@ -2117,6 +2331,7 @@ public final class ChatStore {
         self.agentIdentityTask?.cancel()
         self.transcriptWatchdogTask?.cancel()
         self.transcriptWatchdogTask = nil
+        self.cancelHistoryBackfill()
         let previous = self.client
         self.client = nil
         self.subscribedSessionKeys.removeAll()
@@ -2159,6 +2374,8 @@ public final class ChatStore {
             restartDeadlineMs: self.gatewayRestartDeadlineMs,
             nowMs: Date().timeIntervalSince1970 * 1000)
         guard case .connected = state else {
+            self.supportedPushRelay = false
+            self.remotePushReady = false
             self.interruptObservedCompactions()
             // A dropped socket invalidates every server-side subscription, so the next
             // connect has to re-establish them rather than trust this cache.
@@ -2240,9 +2457,10 @@ public final class ChatStore {
             // repeated foregrounds.
             return
         }
+        // Catch up the conversation before waiting on sidebar inventory.
+        await self.resubscribeAndReloadOpenSession()
         await self.subscribeToSessions()
         await self.refreshSessions()
-        await self.resubscribeAndReloadOpenSession()
         await self.sideChat?.reconnect()
     }
 
@@ -2762,9 +2980,7 @@ public final class ChatStore {
 
     private func beginOpeningSelectedSession(previous: String?) {
         self.sessionOpenTask?.cancel()
-        self.historyBackfillGeneration &+= 1
-        self.historyBackfillTask?.cancel()
-        self.historyBackfillTask = nil
+        self.cancelHistoryBackfill()
         self.sessionOpenGeneration &+= 1
         let token = SessionOpenToken(generation: self.sessionOpenGeneration, key: self.selectedSessionKey)
 
@@ -2775,7 +2991,8 @@ public final class ChatStore {
         if let previous, !self.messages.isEmpty {
             let render = self.transcriptCacheShowsAgentWork.flatMap { mode in
                 self.transcriptCacheIsStale ? nil : TranscriptRenderSnapshot(
-                    items: self.transcriptCache, showsAgentWork: mode, builder: self.transcriptBuilder)
+                    items: self.transcriptCache, showsAgentWork: mode, builder: self.transcriptBuilder,
+                    answerPrefix: self.answerPrefix)
             }
             self.transcriptSnapshots.store(self.messages, for: previous, render: render)
         }
@@ -2787,6 +3004,7 @@ public final class ChatStore {
             self.transcriptCache = render.items
             self.transcriptCacheShowsAgentWork = render.showsAgentWork
             self.transcriptBuilder = render.builder
+            self.answerPrefix = render.answerPrefix
             self.transcriptCacheIsStale = false
         }
         self.streamingText = ""
@@ -3021,6 +3239,7 @@ public final class ChatStore {
             }
         }
         do {
+            let generation = self.sessionOpenGeneration
             let firstPage: DecodedHistoryPage
             do {
                 firstPage = try await self.requestHistoryPage(client: client, key: key, offset: 0)
@@ -3029,8 +3248,42 @@ public final class ChatStore {
                 // versions for their largest supported tail, while retaining any fuller cache.
                 firstPage = try await self.requestHistoryPage(client: client, key: key, offset: nil)
             }
-            guard self.selectedSessionKey == key else { return }
-            self.applyHistoryPage(firstPage, key: key, position: .latest)
+            guard self.client === client, self.selectedSessionKey == key else { return }
+            // Don't refetch a slow page just because a live event arrived. Retry the
+            // same page against fresh state once. Sustained mutation falls back to the
+            // original atomic merge rather than starving metadata and acknowledgments.
+            var applied = false
+            for _ in 0..<2 {
+                guard generation == self.sessionOpenGeneration else {
+                    self.historyRefreshCoordinator.requestFollowUp(key: key)
+                    return
+                }
+                guard self.messages.count >= 2_000 else { break }
+                let revision = self.transcriptRevision
+                let echoes = self.pendingEchoes
+                let current = self.messages
+                let showWork = self.transcriptCacheShowsAgentWork ?? true
+                let result = await Task.detached(priority: .userInitiated) {
+                    Self.prepareLatest(firstPage.messages, current: current,
+                                       pendingEchoes: echoes, showsAgentWork: showWork)
+                }.value
+                guard self.client === client, self.selectedSessionKey == key else { return }
+                guard generation == self.sessionOpenGeneration else {
+                    self.historyRefreshCoordinator.requestFollowUp(key: key)
+                    return
+                }
+                guard revision == self.transcriptRevision, echoes == self.pendingEchoes else { continue }
+                self.pendingEchoes = result.echoes
+                if let changed = result.changed { self.publishPreparedHistory(changed, render: result.render) }
+                applied = true
+                break
+            }
+            if !applied {
+                let reconciled = Self.reconciledHistory(firstPage.messages, current: self.messages,
+                                                        pendingEchoes: &self.pendingEchoes)
+                if reconciled != self.messages { self.messages = reconciled }
+            }
+            self.applyLatestMetadata(firstPage, key: key)
             if firstPage.payload.hasMore != true {
                 self.completeHistorySessionKeys.insert(key)
             }
@@ -3061,7 +3314,7 @@ public final class ChatStore {
                     nextOffset: nextOffset)
             }
         } catch {
-            guard self.selectedSessionKey == key else { return }
+            guard self.client === client, self.selectedSessionKey == key else { return }
             // Never clear cached/current messages on a failed refresh. History
             // synchronization is recoverable background work, not a modal user
             // action failure.
@@ -3071,6 +3324,12 @@ public final class ChatStore {
                 message: "Couldn’t refresh this conversation. Showing saved messages.",
                 retryScheduled: willRetry)
         }
+    }
+
+    private func cancelHistoryBackfill() {
+        self.historyBackfillGeneration &+= 1
+        self.historyBackfillTask?.cancel()
+        self.historyBackfillTask = nil
     }
 
     private func scheduleHistoryBackfill(
@@ -3149,16 +3408,18 @@ public final class ChatStore {
                 while true {
                     let revision = self.transcriptRevision
                     let currentMessages = self.messages
-                    let completedMessages = await Task.detached(priority: .utility) {
+                    let showWork = self.transcriptCacheShowsAgentWork ?? true
+                    let (completedMessages, render) = await Task.detached(priority: .utility) {
                         // Pending echoes belong to the live tail and cannot legitimately
                         // match an older page. Keeping them out of this worker also prevents
                         // a months-old user row with the same text from consuming today's send.
                         var noPendingEchoes: [PendingEcho] = []
-                        return Self.reconciledHistory(
+                        let rows = Self.reconciledHistory(
                             olderMessages,
                             current: currentMessages,
                             pendingEchoes: &noPendingEchoes,
                             position: .older)
+                        return (rows, TranscriptRenderSnapshot.prepare(rows, showsAgentWork: showWork))
                     }.value
                     guard !Task.isCancelled,
                           self.historyBackfillGeneration == generation,
@@ -3168,7 +3429,7 @@ public final class ChatStore {
                     // Retry against that new tail instead of publishing a stale snapshot that
                     // would make the just-arrived message disappear.
                     guard self.transcriptRevision == revision else { continue }
-                    self.messages = completedMessages
+                    self.publishPreparedHistory(completedMessages, render: render)
                     break
                 }
             }
@@ -3220,44 +3481,46 @@ public final class ChatStore {
         Task { await self.sendOutbox.acknowledge(requests, sessionKey: sessionKey) }
     }
 
-    private func applyHistoryPage(
-        _ page: DecodedHistoryPage,
-        key: String,
-        position: HistoryPagePosition)
-    {
-        guard self.selectedSessionKey == key else { return }
+    nonisolated static func prepareLatest(
+        _ page: [ChatMessage], current: [ChatMessage], pendingEchoes: [PendingEcho], showsAgentWork: Bool
+    ) -> (changed: [ChatMessage]?, render: TranscriptRenderSnapshot?, echoes: [PendingEcho]) {
+        var echoes = pendingEchoes
+        let rows = Self.reconciledHistory(page, current: current, pendingEchoes: &echoes)
+        guard rows != current else { return (nil, nil, echoes) }
+        return (rows, .prepare(rows, showsAgentWork: showsAgentWork), echoes)
+    }
+
+    private func publishPreparedHistory(_ rows: [ChatMessage], render: TranscriptRenderSnapshot?) {
+        self.messages = rows
+        guard let render else { return }
+        self.transcriptCache = render.items
+        self.transcriptBuilder = render.builder
+        self.answerPrefix = render.answerPrefix
+        self.transcriptCacheShowsAgentWork = render.showsAgentWork
+        self.transcriptCacheIsStale = false
+    }
+
+    private func applyLatestMetadata(_ page: DecodedHistoryPage, key: String) {
         let payload = page.payload
         self.acknowledgeOutbox(page.messages, sessionKey: key)
-        let reconciled = Self.reconciledHistory(
-            page.messages,
-            current: self.messages,
-            pendingEchoes: &self.pendingEchoes,
-            position: position)
-        // Most refreshes (every finished reply, every watchdog reconcile) confirm what is
-        // already on screen. Any `messages` write discards the incremental builder and
-        // re-renders the whole transcript — seconds of main-thread time in a very long
-        // conversation — so publish only a transcript that actually changed.
-        if reconciled != self.messages { self.messages = reconciled }
-        if position == .latest {
-            // Only the bounded newest page, never the accumulated transcript or an older backfill.
-            for message in page.messages.reversed() {
-                if observeSidebarMessage(message, sessionKey: key, latestHistory: true) { break }
-            }
-            let runIds = payload.sessionInfo?.activeRunIds ?? []
-            self.turnActivity.applyHistory(
-                hasActiveRun: payload.sessionInfo?.hasActiveRun,
-                runIds: runIds,
-                newestMessageTimestampMs: self.messages.last?.timestamp)
-            if let inFlightRun = payload.inFlightRun {
-                self.turnActivity.observe(runId: inFlightRun.runId)
-                if self.streamingText.isEmpty { self.streamingText = inFlightRun.text ?? "" }
-            }
-            self.updateAgentTurnActivity()
-            if !self.isAgentTurnActive,
-               Self.transcriptContains(streamingText: self.streamingText, in: self.messages)
-            {
-                self.streamingText = ""
-            }
+        // Only the bounded newest page, never the accumulated transcript or an older backfill.
+        for message in page.messages.reversed() {
+            if observeSidebarMessage(message, sessionKey: key, latestHistory: true) { break }
+        }
+        let runIds = payload.sessionInfo?.activeRunIds ?? []
+        self.turnActivity.applyHistory(
+            hasActiveRun: payload.sessionInfo?.hasActiveRun,
+            runIds: runIds,
+            newestMessageTimestampMs: self.messages.last?.timestamp)
+        if let inFlightRun = payload.inFlightRun {
+            self.turnActivity.observe(runId: inFlightRun.runId)
+            if self.streamingText.isEmpty { self.streamingText = inFlightRun.text ?? "" }
+        }
+        self.updateAgentTurnActivity()
+        if !self.isAgentTurnActive,
+           Self.transcriptContains(streamingText: self.streamingText, in: self.messages)
+        {
+            self.streamingText = ""
         }
     }
 
@@ -3786,11 +4049,16 @@ public final class ChatStore {
             guard let self, self.selectedSessionKey == key else { return }
             let messages = self.messages
             let ledger = self.deliverableLedger
-            let updated = await Task.detached(priority: .utility) {
+            let worker = Task.detached(priority: .utility) {
                 var ledger = ledger
                 ledger.ingest(messages: messages, sessionKey: key)
                 return ledger
-            }.value
+            }
+            let updated = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
             guard !Task.isCancelled, generation == self.deliverableIndexGeneration,
                   updated != self.deliverableLedger else { return }
             do {
@@ -3923,7 +4191,24 @@ public final class ChatStore {
             let response = try decoder.decode(AnyCodable.self, from: data)
             if let key = response["sessionKey"]?.stringValue,
                !SessionKeyMatcher.matches(key, item.sessionKey) { throw ArtifactTransferError.invalid }
-            bytes = try ArtifactTransferPolicy.fileBytes(response)
+            if gatewayMethods.contains("sessions.files.assets"),
+               let file = response["file"], file["previewKind"]?.stringValue == "unsupported",
+               let mime = file["mimeType"]?.stringValue,
+               ["audio/", "video/", "image/"].contains(where: mime.hasPrefix),
+               let size = file["size"]?.intValue {
+                try ArtifactTransferPolicy.validateSize(size, expected: item.sizeBytes)
+                let name = (path as NSString).lastPathComponent
+                guard let ref = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics), !ref.isEmpty else {
+                    throw ArtifactTransferError.invalid
+                }
+                let payload = try await client.request(method: "sessions.files.assets",
+                    params: ["sessionKey": item.sessionKey, "path": path, "refs": [ref]], timeoutMs: 60000)
+                try assertTransferCurrent(generation)
+                bytes = try ArtifactTransferPolicy.mediaBytes(decoder.decode(AnyCodable.self, from: payload),
+                                                              ref: ref, mime: mime, size: size)
+            } else {
+                bytes = try ArtifactTransferPolicy.fileBytes(response)
+            }
         }
         try assertTransferCurrent(generation)
         let fileCache = self.deliverableFiles.scoped(to: gatewayURL)
@@ -4216,7 +4501,7 @@ public final class ChatStore {
         case "session.message":
             self.handleSessionMessage(event)
         case "users.prefs.changed":
-            if event.payload?["keys"]?.arrayValue?.contains(where: { $0.stringValue == SidebarPreferences.chatPreferenceKey }) == true {
+            if event.payload?["keys"]?.arrayValue?.contains(where: { $0.stringValue == SidebarPreferences.chatPreferenceKey || $0.stringValue?.hasPrefix(Self.projectIconPrefix) == true }) == true {
                 Task { await self.syncChatSidebar() }
             }
             if event.payload?["keys"]?.arrayValue?.contains(where: { $0.stringValue == SideChatArchive.preferenceKey }) == true {
@@ -4281,6 +4566,8 @@ public final class ChatStore {
             }
         case "cron":
             self.handleCronEvent(event)
+        case "notification.reminder":
+            self.recordReminderNotification(event)
         case "task":
             // Tasks surface through session rows, so there is no in-place list to merge
             // into; the debounced refresh turns an upsert burst into one sessions.list.
@@ -4464,13 +4751,15 @@ public final class ChatStore {
             self.activeWorkItems = []
         }
         self.acknowledgeOutbox([message], sessionKey: key)
-        let merged = Self.mergedMessages(self.messages, incoming: message, pendingEchoes: &self.pendingEchoes)
-        // `mergedMessages` either drops a duplicate, replaces an optimistic bubble in place,
-        // or appends — and only the append leaves every earlier row untouched, which is the
-        // one case the incremental transcript builder can extend through. A delivered
-        // claude-cli reply also collapses the imported rows it duplicates, so the prefix is
-        // compared rather than assumed from the count.
-        if merged.count == self.messages.count + 1, merged.dropLast().elementsEqual(self.messages) {
+        // A duplicate has already been published. Keep the acknowledgment above, but
+        // don't invalidate the render cache, save history or restart the result scanner.
+        let current = self.messages
+        guard !current.indices.contains(where: { current[$0].id == message.id }) else { return }
+        let merged = Self.mergeNewMessage(current, incoming: message, pendingEchoes: &self.pendingEchoes)
+        // Only CLI duplicate collapse can both append and rewrite an earlier row.
+        // Normal appends need no deep prefix comparison.
+        if merged.count == current.count + 1,
+           message.transport != "cli" || merged.dropLast().elementsEqual(current) {
             self.appendingToTranscript { self.messages = merged }
         } else {
             self.messages = merged
@@ -4493,6 +4782,12 @@ public final class ChatStore {
         pendingEchoes: inout [PendingEcho]
     ) -> [ChatMessage] {
         guard !messages.contains(where: { $0.id == incoming.id }) else { return messages }
+        return Self.mergeNewMessage(messages, incoming: incoming, pendingEchoes: &pendingEchoes)
+    }
+
+    private nonisolated static func mergeNewMessage(
+        _ messages: [ChatMessage], incoming: ChatMessage, pendingEchoes: inout [PendingEcho]
+    ) -> [ChatMessage] {
         var merged = messages
         if incoming.isUser, let requestID = incoming.gatewayRequestID,
            let index = merged.firstIndex(where: { $0.localIdempotencyKey == requestID || $0.gatewayRequestID == requestID }) {
@@ -4520,7 +4815,9 @@ public final class ChatStore {
         // rows carry position-salted content ids, so an id check alone cannot recognise them.
         // Match on transcript content and keep the id the transcript already renders instead
         // of appending a second copy of the same reply.
-        if let existingIndex = merged.firstIndex(where: { Self.isSameTranscriptEntry($0, incoming) }) {
+        if let timestamp = incoming.timestamp, let existingIndex = merged.indices.first(where: {
+            merged[$0].timestamp == timestamp && Self.isSameTranscriptEntry(merged[$0], incoming)
+        }) {
             var replacement = incoming.withID(merged[existingIndex].id)
             replacement.localImageData = merged[existingIndex].localImageData
             merged[existingIndex] = replacement
@@ -4897,10 +5194,32 @@ public final class ChatStore {
                 .contains(message["openclawDeliveryMirror"]?["kind"]?.stringValue ?? "")
             guard !(message["provider"]?.stringValue == "openclaw" && artifactModel), !mirror else { return }
         }
+        self.recordNativeAlert(sessionKey: sessionKey, runID: runID, kind: .taskCompleted)
+    }
+
+    private func recordReminderNotification(_ event: EventFrame) {
+        // Emitted by the gateway only after committing a scheduled result to this
+        // conversation. A cron status or a transcript replay is not a due reminder.
+        guard let payload = event.payload,
+              payload["replay"]?.boolValue != true,
+              payload["replayed"]?.boolValue != true,
+              let sessionKey = payload["sessionKey"]?.stringValue, !sessionKey.isEmpty,
+              sessionKey.utf8.count <= 2048,
+              sessionKey.rangeOfCharacter(from: .controlCharacters) == nil,
+              let runID = payload["runId"]?.stringValue, !runID.isEmpty,
+              runID.utf8.count <= 512,
+              runID.rangeOfCharacter(from: .controlCharacters) == nil else { return }
+        let key = sessionKey.lowercased()
+        guard !key.contains(":cron:"), !key.contains(":incognito-"),
+              !(key.split(separator: ":").last?.hasPrefix("dreaming-") ?? false) else { return }
+        self.recordNativeAlert(sessionKey: sessionKey, runID: runID, kind: .reminderDue)
+    }
+
+    private func recordNativeAlert(sessionKey: String, runID: String, kind: NativeNotificationKind) {
         // iOS always assigns delivery to APNs, including while registration/status
         // sync is pending. A transient failure cannot open a competing local sender.
         if self.usesRemoteCompletionDelivery { return }
-        let eventID = "completion:\(runID)"
+        let eventID = "\(kind.eventPrefix):\(runID)"
         let dedupeID = "\(self.profile.id):\(eventID)"
         let now = Date()
         let linkage = NotificationLinkage(
@@ -4935,7 +5254,7 @@ public final class ChatStore {
             _ = self.notificationLedger.markEligible(
                 dedupeID: dedupeID,
                 at: now,
-                detail: "task-completed")
+                detail: kind.rawValue)
         } else {
             let reason = !enabled ? "notifications-off" : (hidden ? "hidden" : (muted ? "muted" : (visible ? "visible-session" : "test-host")))
             _ = self.notificationLedger.markSuppressed(
@@ -4948,15 +5267,13 @@ public final class ChatStore {
 
         // Lock-screen copy is intentionally generic: neither session titles nor previews
         // should expose private work to someone holding a locked device.
-        let title = "Task complete"
-        let body = "Open Cast to view the result."
         Task {
             let outcome = await NativeNotificationDelivery.shared.deliver(
                 identifier: dedupeID,
                 workspaceID: self.profile.id,
                 sessionKey: sessionKey,
-                title: title,
-                body: body)
+                title: kind.title,
+                body: kind.body)
             self.completeNativeNotification(dedupeID: dedupeID, outcome: outcome)
         }
     }
@@ -5080,8 +5397,7 @@ public final class ChatStore {
     /// persisted per-run ledger used by local events. Replayed socket finals stay silent.
     @discardableResult
     public func observeRemoteCompletion(_ destination: NativeNotificationDestination, presenting: Bool) -> Bool {
-        guard self.acceptsRemoteNotification(destination), let runID = destination.runID else { return false }
-        let eventID = "completion:\(runID)"
+        guard self.acceptsRemoteNotification(destination), let eventID = destination.eventID else { return false }
         let dedupeID = "\(self.profile.id):\(eventID)"
         let now = Date()
         guard self.notificationLedger.observe(dedupeID: dedupeID,
@@ -5093,15 +5409,41 @@ public final class ChatStore {
         if suppressed {
             _ = self.notificationLedger.markSuppressed(dedupeID: dedupeID, at: now, reason: "foreground-policy")
         } else {
-            _ = self.notificationLedger.markEligible(dedupeID: dedupeID, at: now, detail: "remote-task-completed")
+            _ = self.notificationLedger.markEligible(dedupeID: dedupeID, at: now, detail: "remote-\(destination.kind.rawValue)")
             _ = self.notificationLedger.markDelivered(dedupeID: dedupeID, at: now, detail: "remote-notification")
         }
         self.publishOperationsState()
         return !suppressed
     }
 
+    public func sendPushTest() async -> String {
+        guard let client, case .connected = connectionState, remotePushEnabled, remotePushReady,
+              gatewayMethods.contains("push.native.test") else { return "Connect and enable notifications first." }
+        let generation = clientGeneration
+        struct Receipt: Decodable { let accepted: Bool }
+        do {
+            let data = try await client.request(method: "push.native.test", params: ["workspaceId": profile.id])
+            guard generation == clientGeneration, remotePushEnabled else { return "Workspace changed. Check Notification Center." }
+            let result = try decoder.decode(Receipt.self, from: data)
+            return result.accepted ? "Apple accepted the test. Look for a Cast banner or check Notification Center." :
+                "Apple acceptance wasn’t confirmed. Check your connection and notification settings."
+        } catch {
+            return "Couldn’t confirm the test. Check Notification Center before trying again."
+        }
+    }
+
     private func syncRemotePush() async {
         self.remotePushReady = false
+        // Relay revocation does not depend on the user's gateway being online.
+        var relayRevocationPending = false
+        if !self.remotePushEnabled {
+            do { try await NativePushRelay.shared.revoke(workspaceID: self.profile.id) }
+            catch {
+                relayRevocationPending = true
+                self.remotePushStatus = "Notifications are off here. Reconnect to finish disabling remote alerts."
+                // Still unregister from the gateway below when it is reachable.
+            }
+        }
         let takeover = self.remotePushTakeoverRequested
         self.remotePushTakeoverRequested = false
         guard let client = self.client, case .connected = self.connectionState else {
@@ -5117,6 +5459,8 @@ public final class ChatStore {
             let initialData = try await client.request(method: "push.native.status", params: [:])
             let initial = try self.decoder.decode(NativePushStatus.self, from: initialData)
             guard generation == self.clientGeneration else { return }
+            self.supportedPushRelay = initial.supportedTransports?.contains("relay") == true &&
+                NativePushRelayConfiguration.validates(deviceID: initial.gatewayDeviceId, publicKey: initial.gatewayPublicKey ?? "", origin: initial.relayOrigin)
             self.remotePushManagedElsewhere = initial.isManagedElsewhere(workspaceID: self.profile.id)
             if self.remotePushManagedElsewhere && !(takeover && self.remotePushEnabled) {
                 self.remotePushStatus = "Task alerts are managed by another workspace on this device."
@@ -5124,10 +5468,13 @@ public final class ChatStore {
             }
             if !self.remotePushEnabled {
                 _ = try await client.request(method: "push.native.unregister", params: ["workspaceId": self.profile.id])
-                self.remotePushStatus = "Remote notifications are off."
+                self.remotePushStatus = relayRevocationPending
+                    ? "Notifications are off here. Reconnect to finish disabling remote alerts."
+                    : "Remote notifications are off."
                 return
             }
             guard await NativeNotificationDelivery.shared.isAuthorized() else {
+                try await NativePushRelay.shared.revoke(workspaceID: self.profile.id)
                 _ = try await client.request(method: "push.native.unregister", params: ["workspaceId": self.profile.id])
                 self.remotePushStatus = "Allow Cast notifications in Settings to receive task alerts."
                 return
@@ -5144,10 +5491,34 @@ public final class ChatStore {
                 self.remotePushStatus = "Too many muted chats to safely enable remote notifications."
                 return
             }
-            var parameters: [String: Any] = [
-                "token": token, "topic": topic, "environment": environment,
-                "workspaceId": self.profile.id, "enabled": true, "excludedSessionKeys": excluded,
-            ]
+            guard environment == "production", self.supportedPushRelay else {
+                self.remotePushStatus = "This build and workspace need the Cast production relay."
+                return
+            }
+            var parameters: [String: Any]
+            do {
+                guard let publicKey = initial.gatewayPublicKey else { throw NativePushRelayError.invalidIdentity }
+                self.remotePushStatus = "Verifying this device for notifications…"
+                let relay = try await NativePushRelay.shared.registration(
+                    workspaceID: self.profile.id, token: token, gatewayID: initial.gatewayDeviceId,
+                    publicKey: publicKey, origin: initial.relayOrigin, force: takeover || !initial.registered || !initial.configured)
+                guard generation == self.clientGeneration, self.remotePushEnabled else {
+                    try await NativePushRelay.shared.revoke(workspaceID: self.profile.id)
+                    return
+                }
+                let currentExcluded = Set(self.mutedSessionKeys).union(self.sidebarPreferences.hiddenKeys).sorted()
+                guard currentExcluded.count <= 1000 else {
+                    try await NativePushRelay.shared.revoke(workspaceID: self.profile.id)
+                    throw NativePushRelayError.invalidResponse
+                }
+                parameters = [
+                    "transport": "relay", "relayHandle": relay.grant.relayHandle,
+                    "sendGrant": relay.grant.sendGrant, "expiresAtMs": relay.grant.expiresAtMs,
+                    "relayOrigin": NativePushRelayConfiguration.origin, "installationId": relay.installationID,
+                    "gatewayDeviceId": initial.gatewayDeviceId, "topic": topic, "environment": environment,
+                    "workspaceId": self.profile.id, "enabled": true, "excludedSessionKeys": currentExcluded,
+                ]
+            }
             if takeover, let previous = initial.workspaceId, previous != self.profile.id {
                 parameters["replaceWorkspaceId"] = previous
             }
@@ -5171,11 +5542,7 @@ public final class ChatStore {
             ], forKey: self.remotePushBindingKey)
             self.remotePushManagedElsewhere = status.isManagedElsewhere(workspaceID: self.profile.id)
             self.remotePushReady = status.registered && status.workspaceId == self.profile.id && status.enabled && status.configured
-            self.remotePushStatus = self.remotePushManagedElsewhere
-                ? "Task alerts are managed by another workspace on this device."
-                : self.remotePushReady
-                ? "Task alerts are ready, even when Cast is closed."
-                : "This workspace still needs notification delivery configured."
+            self.remotePushStatus = status.readinessMessage(workspaceID: self.profile.id)
         } catch {
             self.remotePushStatus = "Notification settings could not sync. Reconnect to try again."
         }

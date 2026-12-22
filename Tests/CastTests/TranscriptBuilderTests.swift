@@ -373,6 +373,39 @@ final class TranscriptBuilderTests: XCTestCase {
         })
     }
 
+    func testAnswerCheckpointMatchesFullFilterAtEveryAppendAndBatchBoundary() {
+        let media = ChatMessage(id: "photo", role: "assistant", blocks: Self.text("caption").blocks,
+            timestamp: 1_784_600_000_000, mediaPaths: ["result.jpg"], mediaTypes: ["image/jpeg"])
+        let rows = [
+            Self.text("leading"), Self.toolCall("Bash"), Self.text("replacement"),
+            Self.text("question", role: "user"), Self.text("follow-up", role: "user"),
+            Self.toolResult(), media, Self.toolCall("Read"), Self.text("final"),
+            Self.text("next", role: "user", ts: 1_784_600_000_000 + Self.dayMs),
+            Self.text("another answer", ts: 1_784_600_000_001 + Self.dayMs)
+        ]
+        for split in 0...rows.count {
+            var prefix = AnswerTranscriptPrefix()
+            for count in split...rows.count {
+                let current = Array(rows.prefix(count))
+                XCTAssertEqual(prefix.render(current), TranscriptBuilder.items(from: current, showAgentWork: false))
+                XCTAssertEqual(prefix.sourceCount, current.lastIndex { $0.isUser }.map { $0 + 1 } ?? 0)
+            }
+        }
+    }
+
+    @MainActor
+    func testAnswerCheckpointIsDiscardedOnSameSizeRewriteAndModeChange() {
+        let store = ChatStore(profile: .unconfigured)
+        for text in ["first", "edited"] {
+            let rows = [Self.text(text, role: "user"), Self.toolCall("Read"), Self.text("reply")]
+            store.installOfflineDiagnosticTranscript(rows)
+            for mode in [false, true, false] {
+                XCTAssertEqual(store.transcriptItems(showAgentWork: mode),
+                               TranscriptBuilder.items(from: rows, showAgentWork: mode))
+            }
+        }
+    }
+
     func testActiveTurnStatusRemainsVisibleWhenDetailsAreHidden() {
         let presentation = AgentTurnPresentation(
             isActive: true,
@@ -591,7 +624,7 @@ final class TranscriptFollowStateTests: XCTestCase {
         var state = TranscriptFollowState()
 
         state.scrollPhaseChanged(userDriven: true, isNearBottom: true)
-        state.geometryChanged(isNearBottom: false)
+        state.geometryChanged(isNearBottom: false, readerScrolledAway: true)
         XCTAssertFalse(state.followsLatest)
 
         state.scrollPhaseChanged(userDriven: false, isNearBottom: false)
@@ -616,10 +649,38 @@ final class TranscriptReaderScrollTests: XCTestCase {
         XCTAssertFalse(state.followsLatest, "An idle phase is not intent to jump back")
     }
 
-    func testTouchingScrollPausesBeforeStreamingCanReanchor() {
+    func testTouchWithoutMovementDoesNotHideNextReply() {
         var state = TranscriptFollowState()
         state.scrollPhaseChanged(userDriven: true, isNearBottom: true)
-        XCTAssertFalse(state.followsLatest)
+        state.scrollPhaseChanged(userDriven: false, isNearBottom: true)
+        state.geometryChanged(isNearBottom: false) // reply grows after a tap
+        XCTAssertTrue(state.followsLatest)
+    }
+
+    func testKeyboardDismissalDoesNotCountAsScrollingBackToLive() {
+        let readingHistory = reading(container: 300, offset: 3500)
+        XCTAssertFalse(reading(container: 600, offset: 3500).returnedToTail(from: readingHistory))
+        XCTAssertTrue(reading(container: 300, offset: 3700).returnedToTail(from: readingHistory))
+    }
+
+    func testSlowGestureAccumulatesSubpointMovementWhileStreaming() {
+        let start = reading(offset: 3400)
+        let samples = (1...20).map { i in
+            reading(content: 4000 + CGFloat(i), offset: 3400 - CGFloat(i) * 0.3)
+        }
+        XCTAssertFalse(samples[0].movedIntoHistory(from: start))
+        XCTAssertTrue(samples[7...].allSatisfy { $0.movedIntoHistory(from: start) })
+    }
+
+    func testGestureCanLeaveTailWhileTokensChangeHeight() {
+        let tail = reading(offset: 3400)
+        XCTAssertTrue(reading(content: 4070, offset: 3300).movedIntoHistory(from: tail))
+        XCTAssertFalse(reading(content: 4070, offset: 3400).movedIntoHistory(from: tail))
+        XCTAssertFalse(tail.movedIntoHistory(from: reading(offset: 3440)))
+    }
+
+    func testBottomBounceIsNotReadingHistory() {
+        XCTAssertFalse(reading(offset: 3400).indicatesReaderScroll(from: reading(offset: 3440)))
     }
 
     func testUnchangedGeometryCannotTriggerAnotherReanchor() {
@@ -688,17 +749,28 @@ final class TranscriptReaderScrollTests: XCTestCase {
 }
 
 final class TranscriptWindowTests: XCTestCase {
+    func testReadingHistoryStillAppendsOrdinaryIncomingRepliesBelowTheReader() {
+        let window = TranscriptWindow(initialItemCount: 200)
+        let reading = window.selection(totalItemCount: 1003, anchoredStartIndex: 800, anchoredEndIndex: 1000)
+        XCTAssertEqual(reading.range, 800..<1003)
+    }
+
     func testEarlierExpansionAfterManyUnreadMessagesUsesReadingAnchor() {
         var window = TranscriptWindow(initialItemCount: 200, expansionItemCount: 200)
         window.showEarlier(totalItemCount: 1300, anchoredStartIndex: 800)
         let selection = window.selection(totalItemCount: 1300, anchoredStartIndex: 800, anchoredEndIndex: 1000)
-        XCTAssertEqual(selection.range, 600..<1000)
-        XCTAssertEqual(selection.visibleItemCount, 400)
+        XCTAssertEqual(selection.range, 600..<1200)
+        XCTAssertEqual(selection.visibleItemCount, 600)
     }
 
-    func testFrozenReadingWindowDoesNotRenderAnUnboundedUnreadTail() {
+    func testMissingEndAnchorCannotRenderUnlimitedHistory() {
         let window = TranscriptWindow(initialItemCount: 200)
-        XCTAssertEqual(window.selection(totalItemCount: 100000, anchoredStartIndex: 800, anchoredEndIndex: 1000).range, 800..<1000)
+        XCTAssertEqual(window.selection(totalItemCount: 100000, anchoredStartIndex: 800).range, 800..<1200)
+    }
+
+    func testReadingWindowCapsUnreadGrowthAtOnePage() {
+        let window = TranscriptWindow(initialItemCount: 200)
+        XCTAssertEqual(window.selection(totalItemCount: 100000, anchoredStartIndex: 800, anchoredEndIndex: 1000).range, 800..<1200)
     }
 
     func testReadingWindowDoesNotEvictRowsWhenMessagesArrive() {
@@ -773,6 +845,24 @@ final class TranscriptWindowTests: XCTestCase {
         XCTAssertEqual(window.requestedItemCount, TranscriptWindow.defaultInitialItemCount)
     }
 
+    func testEagerPagingCanRecoverTheEntireHistoryWithoutGaps() {
+        let total = 1_503
+        var window = TranscriptWindow.stagedForEagerRendering()
+        while window.growTowardInitialWindow() {}
+        XCTAssertEqual(window.selection(totalItemCount: total).range, (total - 32)..<total)
+        XCTAssertEqual(TranscriptWindow().selection(totalItemCount: total).range, (total - 200)..<total)
+        var page = window.selection(totalItemCount: total)
+        while page.canShowEarlier {
+            let start = page.range.lowerBound
+            window.showEarlier(totalItemCount: total, anchoredStartIndex: start)
+            let next = window.selection(totalItemCount: total)
+            XCTAssertEqual(next.range, (start - page.nextExpansionItemCount)..<total)
+            guard next.range.lowerBound < start else { return XCTFail("Paging stalled") }
+            page = next
+        }
+        XCTAssertEqual(page.range, 0..<total)
+    }
+
     func testEagerWindowPaintsTheTailFirstThenGrowsInBoundedSteps() {
         var window = TranscriptWindow.stagedForEagerRendering()
         XCTAssertEqual(window.requestedItemCount, TranscriptWindow.eagerFirstPaintItemCount)
@@ -783,14 +873,14 @@ final class TranscriptWindowTests: XCTestCase {
         var sizes = [window.requestedItemCount]
         while window.growTowardInitialWindow() { sizes.append(window.requestedItemCount) }
         sizes.append(window.requestedItemCount)
-        XCTAssertEqual(sizes.last, TranscriptWindow.defaultInitialItemCount)
+        XCTAssertEqual(sizes.last, TranscriptWindow.eagerInitialItemCount)
         for (smaller, larger) in zip(sizes, sizes.dropFirst()) {
             XCTAssertGreaterThan(larger, smaller)
             XCTAssertLessThanOrEqual(larger - smaller, TranscriptWindow.eagerStagedGrowthItemCount)
         }
         XCTAssertFalse(window.needsStagedGrowth)
         XCTAssertFalse(window.growTowardInitialWindow(), "Growth stops at the normal window")
-        XCTAssertEqual(window.requestedItemCount, TranscriptWindow.defaultInitialItemCount)
+        XCTAssertEqual(window.requestedItemCount, TranscriptWindow.eagerInitialItemCount)
     }
 
     func testResetNeverJumpsAStagedWindowToFullSize() {
@@ -798,16 +888,16 @@ final class TranscriptWindowTests: XCTestCase {
         window.growTowardInitialWindow()
         let partial = window.requestedItemCount
         window.reset()
-        XCTAssertEqual(window.requestedItemCount, partial, "Resuming the tail must not build 200 rows at once")
+        XCTAssertEqual(window.requestedItemCount, partial, "Resuming the tail must not build all rows at once")
         XCTAssertTrue(window.needsStagedGrowth)
 
         while window.growTowardInitialWindow() {}
         window.showEarlier(totalItemCount: 1_000)
-        XCTAssertEqual(window.requestedItemCount, 400)
+        XCTAssertEqual(window.requestedItemCount, 2 * TranscriptWindow.eagerInitialItemCount)
         XCTAssertFalse(window.growTowardInitialWindow(), "Growth never shrinks or extends a reader's expansion")
-        XCTAssertEqual(window.requestedItemCount, 400)
+        XCTAssertEqual(window.requestedItemCount, 2 * TranscriptWindow.eagerInitialItemCount)
         window.reset()
-        XCTAssertEqual(window.requestedItemCount, TranscriptWindow.defaultInitialItemCount)
+        XCTAssertEqual(window.requestedItemCount, TranscriptWindow.eagerInitialItemCount)
         window.resetForFirstPaint()
         XCTAssertEqual(window.requestedItemCount, TranscriptWindow.eagerFirstPaintItemCount)
     }
@@ -821,7 +911,7 @@ final class TranscriptWindowTests: XCTestCase {
         XCTAssertEqual(expanded.range.upperBound, 1_000)
         XCTAssertEqual(
             expanded.visibleItemCount,
-            TranscriptWindow.eagerFirstPaintItemCount + TranscriptWindow.defaultExpansionItemCount)
+            TranscriptWindow.eagerFirstPaintItemCount + TranscriptWindow.eagerInitialItemCount)
     }
 
     func testCountsAreSanitizedAndSelectionHandlesEmptyInput() {
@@ -985,7 +1075,17 @@ final class TranscriptRealtimeLayoutTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         var previousHeight = try XCTUnwrap(scroll.documentView).bounds.height
         for count in [13, 20, 30] {
+            if count == 20 {
+                host.rootView = ChatView(store: store, allowsSending: false, showsComposer: false)
+                    .environment(\.scenePhase, .background)
+                try await Task.sleep(for: .milliseconds(100))
+            }
             store.installOfflineDiagnosticTranscript(rows(count))
+            if count == 20 {
+                try await Task.sleep(for: .milliseconds(100))
+                host.rootView = ChatView(store: store, allowsSending: false, showsComposer: false)
+                    .environment(\.scenePhase, .active)
+            }
             try await Task.sleep(for: .milliseconds(350))
             let document = try XCTUnwrap(scroll.documentView)
             XCTAssertGreaterThan(document.bounds.height, previousHeight,

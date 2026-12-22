@@ -250,6 +250,33 @@ final class ChatWorkStoreTests: XCTestCase {
                          transcriptCacheRoot: root, operationsLedgerRoot: root.appendingPathComponent("operations"))
     }
 
+    func testSystemInspectorRevealAndDismissalRespectCurrentOwner() {
+        let store = makeStore()
+        let inspector = SideChatInspector(store: store, isPresented: Binding(
+            get: { store.isSideChatPresented }, set: { store.isSideChatPresented = $0 }))
+        let visible = inspector.anyPresented
+        XCTAssertFalse(visible.wrappedValue)
+        visible.wrappedValue = true
+        XCTAssertTrue(store.isResultReviewPresented)
+        XCTAssertTrue(visible.wrappedValue)
+        visible.wrappedValue = false
+        XCTAssertFalse(store.isResultReviewPresented)
+
+        store.activityInspectorReplyID = "reply"
+        visible.wrappedValue = true
+        XCTAssertEqual(store.activityInspectorReplyID, "reply")
+        XCTAssertFalse(store.isResultReviewPresented)
+        visible.wrappedValue = false
+        XCTAssertNil(store.activityInspectorReplyID)
+
+        store.isSideChatPresented = true
+        visible.wrappedValue = true
+        XCTAssertTrue(store.isSideChatPresented)
+        XCTAssertFalse(store.isResultReviewPresented)
+        visible.wrappedValue = false
+        XCTAssertFalse(visible.wrappedValue)
+    }
+
     func testSideChatAndResultReviewAreMutuallyExclusive() {
         let store = self.makeStore()
         store.presentResultReview()

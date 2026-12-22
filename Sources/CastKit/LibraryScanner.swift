@@ -116,8 +116,10 @@ public enum LibraryScanner {
         return items
     }
 
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     static func urls(in text: String) -> [URL] {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return [] }
+        guard let detector = linkDetector else { return [] }
         let range = NSRange(text.startIndex ..< text.endIndex, in: text)
         return detector.matches(in: text, options: [], range: range).compactMap { match in
             guard let url = match.url, let scheme = url.scheme?.lowercased(),

@@ -164,14 +164,12 @@ public struct TranscriptWindow: Sendable, Equatable {
     }
     public static let defaultInitialItemCount = 200
     public static let defaultExpansionItemCount = 200
-    /// Rows an eager (non-lazy) transcript builds before its first paint after a
-    /// conversation is opened. An eager stack instantiates and lays out every row in its
-    /// window synchronously, so opening straight at `initialItemCount` froze the macOS main
-    /// thread for well over a second on every switch, cached or not. This is a few
-    /// viewports of tail; the rest of the window follows in `stagedGrowthItemCount` steps.
-    /// Each step also pays a fixed relayout cost, so steps are few rather than tiny.
-    public static let eagerFirstPaintItemCount = 16
-    public static let eagerStagedGrowthItemCount = 23
+    /// The Mac builds every visible-window row synchronously. Bound both the work
+    /// that can block the next key and the old view tree torn down on the next switch.
+    /// Lazy layouts keep their larger window. This never trims cached or searchable history.
+    public static let eagerInitialItemCount = 32
+    public static let eagerFirstPaintItemCount = 6
+    public static let eagerStagedGrowthItemCount = 2
 
     public let initialItemCount: Int
     public let expansionItemCount: Int
@@ -197,7 +195,10 @@ public struct TranscriptWindow: Sendable, Equatable {
 
     /// The window an eager transcript uses: a small first paint, then staged growth.
     public static func stagedForEagerRendering() -> Self {
-        Self(firstPaintItemCount: Self.eagerFirstPaintItemCount)
+        Self(
+            initialItemCount: Self.eagerInitialItemCount,
+            expansionItemCount: Self.eagerInitialItemCount,
+            firstPaintItemCount: Self.eagerFirstPaintItemCount)
     }
 
     /// True while a freshly opened conversation still shows fewer rows than its normal
@@ -227,7 +228,11 @@ public struct TranscriptWindow: Sendable, Equatable {
         // Keep the top row stable while reading; a sliding suffix removes content above
         // the viewport on every arriving message, changing the reader's scroll offset.
         let start = min(total - visible, max(0, anchoredStartIndex ?? total))
-        let end = min(total, max(start, anchoredEndIndex ?? total))
+        // Let ordinary arrivals render below a stationary reader. Cap the extra
+        // rows at one page so a long absence cannot realize an entire backlog.
+        let fallback = start + min(total - start, self.requestedItemCount)
+        let anchor = min(total, max(start, anchoredEndIndex ?? fallback))
+        let end = anchor + min(total - anchor, self.expansionItemCount)
         return TranscriptWindowSelection(
             range: start..<end,
             hiddenItemCount: start,
@@ -442,6 +447,25 @@ public struct IncrementalTranscriptBuilder: Sendable {
     }
 }
 
+/// An assistant's last text can be displaced by a later reply, but only until the
+/// next user message. Keep the grouping state through that boundary, including
+/// any open group and day, and render the provisional answer on a copy.
+/// Only valid for append-only changes; a rewrite must discard this checkpoint.
+struct AnswerTranscriptPrefix: Sendable {
+    private var stable = IncrementalTranscriptBuilder()
+    private(set) var sourceCount = 0
+
+    mutating func render(_ rows: [ChatMessage]) -> [TranscriptItem] {
+        if let boundary = rows[sourceCount...].lastIndex(where: { $0.role == "user" }) {
+            stable.append(contentsOf: TranscriptBuilder.answers(in: rows[sourceCount...boundary]))
+            sourceCount = boundary + 1
+        }
+        var visible = stable
+        visible.append(contentsOf: TranscriptBuilder.answers(in: rows[sourceCount...]))
+        return visible.items
+    }
+}
+
 public enum TranscriptBuilder {
     static let groupGapMs: Double = 7 * 60 * 1000
 
@@ -451,9 +475,7 @@ public enum TranscriptBuilder {
     /// messages, and day changes break a run. Messages with something renderable — text,
     /// tool calls, or media — participate; everything else is skipped.
     ///
-    /// `showAgentWork: false` is a whole-history filter (`answers(from:)` keeps only the
-    /// last text of each assistant stretch), so it is applied up front and cannot be
-    /// extended message by message. `showAgentWork: true` is the incremental path.
+    /// This full build is also the reference for both incremental display modes.
     public static func items(
         from sourceMessages: [ChatMessage],
         showAgentWork: Bool = true,
@@ -480,6 +502,10 @@ public enum TranscriptBuilder {
     /// carry media. User messages pass through untouched. Pure so views can apply it
     /// per-render off a persisted toggle.
     public static func answers(from messages: [ChatMessage]) -> [ChatMessage] {
+        self.answers(in: messages[...])
+    }
+
+    fileprivate static func answers(in messages: ArraySlice<ChatMessage>) -> [ChatMessage] {
         var result: [ChatMessage] = []
         var segment: [ChatMessage] = []
 
@@ -659,6 +685,19 @@ public struct TranscriptScrollReading: Sendable, Equatable {
         return self.offset + self.containerHeight >= self.contentHeight - tolerance
     }
 
+    public func returnedToTail(from start: Self) -> Bool {
+        self.isAtBottom && start.isSettled && self.offset > start.offset
+    }
+
+    /// During a real gesture, incoming text may change the content height
+    /// on every sample. Do not wait for the stream to stop before letting go.
+    public func movedIntoHistory(from gestureStart: Self) -> Bool {
+        // Measure total travel, not a frame delta: at 120 Hz a careful scroll
+        // can move less than half a point on every single sample.
+        self.isSettled && gestureStart.isSettled && !self.isAtBottom
+            && self.offset < gestureStart.offset - 2
+    }
+
     /// True when the only thing that moved between two settled samples is the offset, and it
     /// moved toward the top. Content growth, a lazy row settling, a keyboard or window
     /// resize, and every programmatic jump to the tail all change a height or move the offset
@@ -673,7 +712,9 @@ public struct TranscriptScrollReading: Sendable, Equatable {
         guard abs(self.contentHeight - previous.contentHeight) <= slack,
               abs(self.containerHeight - previous.containerHeight) <= slack
         else { return false }
-        return self.offset < previous.offset - slack
+        // Rebounding from overscroll to the exact bottom is not a trip into history.
+        return self.offset + self.containerHeight < self.contentHeight
+            && self.offset < previous.offset - slack
     }
 }
 
@@ -704,35 +745,22 @@ public enum TranscriptReanchorPolicy {
 /// only a user-driven scroll can pause following.
 public struct TranscriptFollowState: Sendable, Equatable {
     public private(set) var followsLatest = true
-    private var userScrollActive = false
-
     public init() {}
 
     public mutating func scrollPhaseChanged(userDriven: Bool, isNearBottom: Bool) {
-        self.userScrollActive = userDriven
-        // Touch/wheel intent owns scrolling immediately, not only after the reader has
-        // crossed the near-bottom tolerance. An idle phase never resumes following.
-        if userDriven { self.followsLatest = false }
+        // A touch at the tail may never generate another geometry sample.
+        if userDriven && !isNearBottom { self.followsLatest = false }
     }
 
-    /// `readerScrolledAway` is the geometry-derived evidence of a user scroll (see
-    /// `TranscriptScrollReading.indicatesReaderScroll(from:)`), for platforms and input
-    /// devices whose scroll phases never say `.interacting`.
     public mutating func geometryChanged(isNearBottom: Bool, readerScrolledAway: Bool = false) {
         if readerScrolledAway {
-            self.userScrollActive = true
             self.followsLatest = false
-            return
-        }
-        if isNearBottom {
+        } else if isNearBottom {
             self.resume()
-        } else if self.userScrollActive {
-            self.followsLatest = false
         }
     }
 
     public mutating func resume() {
-        self.userScrollActive = false
         self.followsLatest = true
     }
 }
@@ -806,6 +834,21 @@ public struct ReplyActivityIndex: Sendable, Equatable {
         return nil
     }
 
+    private static func isVisible(_ message: ChatMessage) -> Bool {
+        !message.text.isEmpty || !message.mediaPaths.isEmpty
+            || !message.localImageData.isEmpty || !message.managedAttachments.isEmpty
+    }
+
+    /// Limit summary formatting to the turn containing a displayed assistant row.
+    /// Include later calls and replies, so an earlier update never steals the anchor.
+    static func turnRange(containing id: String, in messages: [ChatMessage]) -> Range<Int>? {
+        guard let index = messages.indices.last(where: { messages[$0].id == id }) else { return nil }
+        func isPrompt(_ row: ChatMessage) -> Bool { row.role == "user" && isVisible(row) }
+        let start = messages[..<index].lastIndex(where: isPrompt) ?? messages.startIndex
+        let end = messages[(index + 1)...].firstIndex(where: isPrompt) ?? messages.endIndex
+        return start..<end
+    }
+
     public static func build(from messages: [ChatMessage]) -> ReplyActivityIndex {
         var result: [String: ReplyActivity] = [:]
         var prompt: ChatMessage?
@@ -829,11 +872,6 @@ public struct ReplyActivityIndex: Sendable, Equatable {
                 models: models,
                 promptDate: prompt?.date,
                 replyDate: anchor.date)
-        }
-
-        func isVisible(_ message: ChatMessage) -> Bool {
-            !message.text.isEmpty || !message.mediaPaths.isEmpty
-                || !message.localImageData.isEmpty || !message.managedAttachments.isEmpty
         }
 
         for message in messages {

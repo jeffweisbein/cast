@@ -15,7 +15,88 @@ final class PersonalChatSidebarTests: XCTestCase {
         store.isNotificationContextVisible = false
         return store
     }
+    @MainActor func testRelaunchRestoresLastChatButNeverOverridesBackOrExplicitRoute() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let first = store(root: root)
+        first.selectedSessionKey = chatKey
+        let reopened = store(root: root)
+        reopened.restoreLastChatIfNeeded()
+        XCTAssertEqual(reopened.selectedSessionKey, chatKey)
+        reopened.selectedSessionKey = nil
+        reopened.restoreLastChatIfNeeded()
+        XCTAssertNil(reopened.selectedSessionKey)
+        let list = store(root: root)
+        list.restoreLastChatIfNeeded()
+        XCTAssertNil(list.selectedSessionKey)
+        list.selectedSessionKey = chatKey
+        let linked = store(root: root)
+        linked.selectedSessionKey = "agent:main:other"
+        linked.restoreLastChatIfNeeded()
+        XCTAssertEqual(linked.selectedSessionKey, "agent:main:other")
+    }
+
+    @MainActor func testRelaunchIsGatewayScopedAndHonorsHidingAndRepairing() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = store(root: root)
+        original.selectedSessionKey = chatKey
+        let other = ChatStore(profile: .init(id: "personal-tests", name: "Test", gatewayURL: URL(string: "wss://elsewhere.invalid")!, accent: "blue"), transcriptCacheRoot: root, operationsLedgerRoot: root)
+        other.restoreLastChatIfNeeded()
+        XCTAssertNil(other.selectedSessionKey)
+        original.setSessionHidden(true, sessionKey: chatKey)
+        let hidden = store(root: root)
+        hidden.restoreLastChatIfNeeded()
+        XCTAssertNil(hidden.selectedSessionKey)
+        original.selectedSessionKey = "agent:main:other"
+        original.forgetLastChat()
+        let reset = store(root: root)
+        reset.restoreLastChatIfNeeded()
+        XCTAssertNil(reset.selectedSessionKey)
+    }
+
     func data(_ value: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: value) }
+
+    func testIconScopeUsesTheProjectNotTheTitleAndKeepsUnassignedChatsSeparate() throws {
+        let one = try row(chatKey, ["projectId": "repo-A"])
+        let two = try row("agent:main:two", ["projectId": "repo-A"])
+        XCTAssertEqual(one.iconScope, two.iconScope)
+        XCTAssertTrue(one.hasIconProject)
+        XCTAssertEqual(one.settingUnread(true).iconScope, one.iconScope)
+        XCTAssertNotEqual(try row(chatKey).iconScope, try row(two.key).iconScope)
+    }
+
+    @MainActor func testProjectIconRoundTripAndRepairLegacyRankOnRefresh() async throws {
+        let first = store(), second = store()
+        let row = try row(chatKey, ["category": "Sample"])
+        for device in [first, second] { device.installSessionSnapshotForTesting([row]) }
+        var server: [String: Any] = [SidebarPreferences.chatPreferenceKey: [chatKey: ["rank": true, "pinned": true]]]
+        func rpc(_ method: String, _ params: [String: Any?]) async throws -> Data {
+            if method == "users.self" { return try data(["profile": ["id": "owner"]]) }
+            if method == "users.prefs.get" {
+                let keys = try XCTUnwrap(params["keys"] as? [String])
+                return try data(["status": "ok", "entries": server.filter { keys.contains($0.key) }])
+            }
+            let wire = try JSONEncoder().encode(GatewayClient.jsonValue(params))
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            for (k, v) in try XCTUnwrap(payload["entries"] as? [String: Any]) {
+                server[k] = v is NSNull ? nil : v
+            }
+            return try data(["status": "ok"])
+        }
+        let icon = Data([11, 22, 33])
+        first.setProjectIcon(icon, project: row.iconScope, workspace: first.profile.id)
+        await first.syncChatSidebar(request: rpc)
+        await second.syncChatSidebar(request: rpc)
+        XCTAssertNil(first.chatSidebarSyncNotice)
+        XCTAssertNil(second.chatSidebarSyncNotice)
+        XCTAssertEqual(second.projectIcon(row.iconScope), icon)
+        let repaired = try XCTUnwrap((server[SidebarPreferences.chatPreferenceKey] as? [String: [String: Any]])?[chatKey]?["rank"] as? NSNumber)
+        XCTAssertNotEqual(CFGetTypeID(repaired), CFBooleanGetTypeID())
+        XCTAssertEqual(repaired.intValue, 1)
+        second.setProjectIcon(Data(), project: row.iconScope, workspace: second.profile.id)
+        await second.syncChatSidebar(request: rpc)
+        await first.syncChatSidebar(request: rpc)
+        XCTAssertNil(first.projectIcon(row.iconScope))
+    }
 
     @MainActor func testSidebarUsesLiveMessageWithoutSelectionAndIgnoresStaleRefresh() throws {
         let store = store()
@@ -44,6 +125,32 @@ final class PersonalChatSidebarTests: XCTestCase {
         XCTAssertEqual(store.sidebarMessage(for: newer).text, "From another device")
         let replacement = try row(chatKey, ["sessionId": "replacement", "lastMessagePreview": "Reset chat"])
         XCTAssertEqual(store.sidebarMessage(for: replacement).text, "Reset chat")
+    }
+
+    @MainActor func testUnopenedChatCatchesUpWithoutChangingSelectionOrLosingNewerEvents() async throws {
+        let store = store()
+        let stale = try row(chatKey, ["lastMessagePreview": "Yesterday", "updatedAt": 1000])
+        store.installSessionSnapshotForTesting([stale])
+        store.keepPersonalChat(chatKey)
+        let selection = store.selectedSessionKey
+        let response = try data(["previews": [["key": chatKey, "status": "ok", "items": [
+            ["role": "assistant", "text": "While the phone was asleep"],
+            ["role": "tool", "text": "tool output"],
+            ["role": "assistant", "text": "NO_REPLY"]]]]])
+        await store.refreshVisibleSidebar([chatKey]) { batch in
+            XCTAssertEqual(batch, [self.chatKey])
+            return response
+        }
+        XCTAssertEqual(store.sidebarMessage(for: stale).text, "While the phone was asleep")
+        XCTAssertEqual(store.selectedSessionKey, selection)
+        await store.refreshVisibleSidebar([chatKey]) { _ in
+            let payload: [String: Any] = ["sessionKey": self.chatKey, "message": [
+                "role": "user", "content": "Even newer", "timestamp": 3000] as [String: Any]]
+            store.handleEvent(try JSONDecoder().decode(EventFrame.self, from:
+                self.data(["event": "session.message", "payload": payload])))
+            return response
+        }
+        XCTAssertEqual(store.sidebarMessage(for: stale).text, "Even newer")
     }
 
     @MainActor func testSidebarShowsAssistantStreamBeforeItsCommittedMessage() throws {
@@ -129,7 +236,7 @@ final class PersonalChatSidebarTests: XCTestCase {
         await store.syncChatSidebar { method, params in
             if method == "users.self" { return try self.data(["profile": ["id": "owner"]]) }
             if method == "users.prefs.get" {
-                reads += 1
+                if (params["keys"] as? [String])?.contains(SidebarPreferences.chatPreferenceKey) == true { reads += 1 }
                 let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(remote))
                 return try self.data(["status": "ok", "entries": [SidebarPreferences.chatPreferenceKey: object]])
             }

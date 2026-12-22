@@ -396,6 +396,20 @@ public final class WorkspaceManager: ObservableObject {
         return true
     }
 
+    #if os(iOS)
+    private(set) var sharingPaused = false
+    public func pauseSharing() {
+        sharingPaused = true
+        self.suspendAllForBackground()
+        self.defaults.set(false, forKey: WorkspaceDisclosure.key)
+    }
+
+    public func allowSharing() {
+        sharingPaused = false
+        self.defaults.set(true, forKey: WorkspaceDisclosure.key)
+    }
+    #endif
+
     public func suspendAllForBackground() {
         for profile in self.profiles {
             self.store(for: profile.id).suspendForBackground()
@@ -403,7 +417,17 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func refreshAllAfterActivation() async {
-        for profile in self.profiles {
+        #if os(iOS)
+        guard !sharingPaused else { return }
+        #endif
+        let selected = self.selectedWorkspaceID
+        if let active = self.profiles.first(where: { $0.id == selected }) {
+            await self.store(for: active.id).refreshAfterActivation()
+        }
+        for profile in self.profiles where profile.id != selected {
+            #if os(iOS)
+            guard !sharingPaused else { return }
+            #endif
             await self.store(for: profile.id).refreshAfterActivation()
         }
     }
@@ -473,6 +497,7 @@ public final class WorkspaceManager: ObservableObject {
         let existing = self.profiles.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })
         let id = existing?.id ?? self.uniqueID(from: name)
         let profile = WorkspaceProfile(id: id, name: name, gatewayURL: payload.url, accent: existing?.accent ?? "purple")
+        try self.prepareNotificationWorkspaceChange(existing: existing, replacement: profile)
         try GatewayCredentialStore.replaceWithBootstrapToken(payload.bootstrapToken, workspaceID: id)
         self.upsert(profile)
         if existing == profile { self.reconnect(workspaceID: id) }
@@ -492,6 +517,7 @@ public final class WorkspaceManager: ObservableObject {
             name: name,
             gatewayURL: url,
             accent: existing?.accent ?? "purple")
+        try self.prepareNotificationWorkspaceChange(existing: existing, replacement: profile)
         try GatewayCredentialStore.setSharedToken(sharedToken.trimmingCharacters(in: .whitespacesAndNewlines), workspaceID: id)
         self.upsert(profile)
         if existing == profile { self.reconnect(workspaceID: id) }
@@ -515,7 +541,18 @@ public final class WorkspaceManager: ObservableObject {
         self.store(for: workspaceID).restartWithStoredCredential()
     }
 
+    private func prepareNotificationWorkspaceChange(existing: WorkspaceProfile?, replacement: WorkspaceProfile) throws {
+        #if os(iOS)
+        guard let existing, existing.gatewayURL != replacement.gatewayURL,
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        try NativePushRelay.shared.markRevocationPending(workspaceID: existing.id)
+        Task { try? await NativePushRelay.shared.revoke(workspaceID: existing.id) }
+        #endif
+    }
+
     private func upsert(_ profile: WorkspaceProfile) {
+        // Re-pairing may change the operator even at the same URL.
+        self.stores[profile.id]?.forgetLastChat()
         if let index = self.profiles.firstIndex(where: { $0.id == profile.id }) {
             self.profiles[index] = profile
             self.stores[profile.id]?.update(profile: profile)
@@ -523,6 +560,7 @@ public final class WorkspaceManager: ObservableObject {
             self.profiles.append(profile)
             _ = self.store(for: profile.id)
         }
+        self.store(for: profile.id).forgetLastChat()
         self.persistProfiles()
         self.select(profile.id)
         self.store(for: profile.id).start()
@@ -594,6 +632,7 @@ public final class WorkspaceManager: ObservableObject {
         guard let inbox = ShareInbox.appGroup else { return }
         let pending = inbox.pending().filter { requestID == nil || $0.id == requestID }
         for request in pending {
+            guard !sharingPaused else { return }
             guard let route = ShareDestinationResolver.exactRoute(
                 for: request,
                 availableWorkspaceIDs: Set(self.profiles.map(\.id)))
@@ -646,6 +685,7 @@ public final class WorkspaceManager: ObservableObject {
                 let message = [request.message, sharedText]
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n\n")
+                guard !sharingPaused else { return }
                 let accepted = destinationStore.send(
                     message,
                     attachments: attachments,

@@ -29,7 +29,7 @@ final class StreamingRenderIsolationTests: XCTestCase {
         }
         TranscriptGrowthPacing.secondsSinceUserInput = { .infinity }
         TranscriptGrowthPacing.didGrowWindow = { [weak self] key, count in
-            if key == Self.key, count >= TranscriptWindow.defaultInitialItemCount { self?.grown = true }
+            if key == Self.key, count >= TranscriptWindow.eagerInitialItemCount { self?.grown = true }
         }
     }
 

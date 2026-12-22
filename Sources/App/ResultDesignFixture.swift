@@ -27,11 +27,11 @@ enum ResultDesignFixture {
     }
 
     static let chats: [Chat] = [
-        Chat(id: "cast", title: "Cast", preview: "The chat list redesign is ready to look at.", minutesAgo: 1,
+        Chat(id: "cast", title: "Launch plan", preview: "The revised schedule is ready.", minutesAgo: 1,
              unread: true, state: .readyToReview(count: 2), pinned: true),
-        Chat(id: "cackles", title: "Cackles", preview: "Checking audio on iPad.", minutesAgo: 2,
+        Chat(id: "cackles", title: "Podcast", preview: "Checking audio levels for episode 12.", minutesAgo: 2,
              unread: false, state: .working, pinned: true),
-        Chat(id: "runpr", title: "RunPR", preview: "Which headline should lead the launch?", minutesAgo: 18,
+        Chat(id: "runpr", title: "Press notes", preview: "Which headline should lead the launch?", minutesAgo: 18,
              unread: false, state: .needsYou(.question), pinned: true),
         Chat(id: "ops", title: "Gateway ops", preview: "Restart approval is waiting.", minutesAgo: 25,
              unread: false, state: .needsYou(.approval), pinned: false),
@@ -44,13 +44,13 @@ enum ResultDesignFixture {
     ]
 
     static let deliverables: [Deliverable] = [
-        Deliverable(id: "f1", sessionKey: "agent:main:cast", messageID: "m3", title: "sidebar-states-dark.png",
+        Deliverable(id: "f1", sessionKey: "agent:main:cast", messageID: "m3", title: "launch-timeline.png",
                     target: "artifact:f1", kind: "Image", sharedAt: ms(minutesAgo: 2),
                     artifactID: "f1", sizeBytes: 482_113, mimeType: "image/png"),
-        Deliverable(id: "f2", sessionKey: "agent:main:cast", messageID: "m3", title: "chat-states.patch",
+        Deliverable(id: "f2", sessionKey: "agent:main:cast", messageID: "m3", title: "launch-brief.pdf",
                     target: "artifact:f2", kind: "Attachment", sharedAt: ms(minutesAgo: 3),
                     artifactID: "f2", sizeBytes: 18_330, mimeType: "text/x-diff"),
-        Deliverable(id: "f3", sessionKey: "agent:main:cast", messageID: "m2", title: "verification-notes.md",
+        Deliverable(id: "f3", sessionKey: "agent:main:cast", messageID: "m2", title: "speaker-notes.md",
                     target: "artifact:f3", kind: "Attachment", sharedAt: ms(minutesAgo: 9),
                     artifactID: "f3", sizeBytes: 6_204, mimeType: "text/markdown"),
         // An ordinary link: excluded from the result surfaces by design.
@@ -66,10 +66,10 @@ enum ResultDesignFixture {
     static var progressCard: ProgressCard? {
         try? JSONDecoder().decode(ProgressCard.self, from: Data("""
         {"sessionKey":"agent:main:cast","revision":7,"updatedAt":\(ms(minutesAgo: 2)),
-         "steps":[{"step":"Derive chat states from live signals","status":"completed"},
-                  {"step":"Result card and review panel","status":"completed"},
-                  {"step":"Focused regression tests","status":"completed"},
-                  {"step":"Independent visual review","status":"in_progress"}]}
+         "steps":[{"step":"Check the production calendar","status":"completed"},
+                  {"step":"Reschedule the announcement","status":"completed"},
+                  {"step":"Update speaker notes","status":"completed"},
+                  {"step":"Check the final timeline","status":"in_progress"}]}
         """.utf8))
     }
 
@@ -98,7 +98,17 @@ struct ResultDesignFixtureView: View {
     @State private var filter: ChatWorkFilter = .all
     @State private var tab: ResultReviewTab = .files
 
+    @Environment(\.horizontalSizeClass) var sizeClass
     var body: some View {
+        if sizeClass == .regular {
+            HStack(spacing: 0) {
+                ScrollView { sidebar }.frame(width: 325)
+                Divider()
+                if scene == .sidebar { chat } else { detail }
+            }
+        } else { detail }
+    }
+    @ViewBuilder var detail: some View {
         switch self.scene {
         case .sidebar:
             #if os(iOS)
@@ -139,7 +149,7 @@ struct ResultDesignFixtureView: View {
             self.section("PINNED", visible.filter(\.pinned))
             self.section("OTHER CHATS", visible.filter { !$0.pinned })
             Spacer(minLength: 0)
-            Text("Offline fixture · fictional chats").font(.caption2).foregroundStyle(.tertiary)
+            Text("Sample workspace").font(.caption2).foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity).padding(8)
         }
     }
@@ -166,23 +176,18 @@ struct ResultDesignFixtureView: View {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     Spacer(minLength: 60)
-                    Text("Make it easier to see which chats need me.")
+                    Text("Can we move the launch to Thursday? Keep the morning clear for rehearsals.")
                         .padding(.horizontal, 14).padding(.vertical, 10)
                         .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("Cast", systemImage: "bubble.left").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Text("Each chat now shows whether it is working, needs you, or has something to review — and your pinned order stays exactly where you put it.")
+                    Label("Launch plan", systemImage: "bubble.left").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text("Thursday works. I moved the announcement to 1 PM and left two hours for rehearsal. The new timeline and speaker notes are ready to review.")
                 }
                 ChatResultCardContent(summary: ResultDesignFixture.summary, state: nil, openReview: {})
-                ChatResultCardContent(
-                    summary: ChatResultSummary(sessionKey: "agent:main:cackles",
-                        ledger: [Deliverable(id: "c1", sessionKey: "agent:main:cackles", messageID: "x",
-                            title: "ipad-audio-log.txt", target: "artifact:c1", kind: "Attachment",
-                            sharedAt: ResultDesignFixture.ms(minutesAgo: 40), artifactID: "c1")],
-                        reviewed: [], progressCard: nil),
-                    state: .working, openReview: {})
-                Text("Offline fixture · fictional result data").font(.caption2).foregroundStyle(.tertiary)
+                UserBubble(text: "What still needs my approval?")
+                MarkdownBody(text: "### Before Thursday\n- **10 AM** · Check the rehearsal link.\n- **Noon** · Approve the final headline.\n- **1 PM** · Give the go-ahead to publish.\n\nI’ll hold the announcement until you approve it.")
+                Text("Sample conversation").font(.caption2).foregroundStyle(.tertiary)
             }
             .padding(16)
         }
@@ -190,7 +195,7 @@ struct ResultDesignFixtureView: View {
 
     func review(_ initial: ResultReviewTab) -> some View {
         ResultReviewPanel(
-            title: "Cast",
+            title: "Launch plan",
             summary: ResultDesignFixture.summary,
             state: nil,
             progressCard: ResultDesignFixture.progressCard,

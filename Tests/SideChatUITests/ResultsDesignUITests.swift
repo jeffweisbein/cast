@@ -29,6 +29,48 @@ final class ResultsDesignUITests: XCTestCase {
                        timeout: timeout) == .completed
     }
 
+    #if os(iOS)
+    func testDoneClosesFallbackResultWithoutReopeningMenu() {
+        checkResultDismissal(orphan: true)
+    }
+
+    func testDoneClosesResultFromCardAndMenu() {
+        checkResultDismissal(orphan: false)
+    }
+
+    private func checkResultDismissal(orphan: Bool) {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--reset-fixture", "--project-fixture", "--results-fixture"]
+        if orphan { app.launchArguments.append("--orphan-inspector") }
+        app.launch()
+        defer { app.terminate() }
+        let conversation = row(app, cast)
+        XCTAssertTrue(conversation.waitForExistence(timeout: 10), app.debugDescription)
+        conversation.tap()
+        let review = app.buttons["result-card-review"]
+        if !orphan {
+            XCTAssertTrue(review.waitForExistence(timeout: 5), app.debugDescription)
+            review.tap()
+        }
+        let panel = app.scrollViews["result-review-panel"]
+        let menu = app.buttons["chat-actions-menu"]
+        for source in [orphan ? "fallback" : "card", "menu"] {
+            if source == "menu" {
+                menu.tap()
+                app.buttons["result-review-toggle"].tap()
+            }
+            XCTAssertTrue(panel.waitForExistence(timeout: 5), app.debugDescription)
+            attach(app, "result-open-" + source)
+            let done = app.buttons["Done"].firstMatch
+            XCTAssertTrue(done.waitForExistence(timeout: 3) && done.isHittable, app.debugDescription)
+            done.tap()
+            XCTAssertTrue(gone(panel), "Done must dismiss the visible Result from " + source)
+            XCTAssertTrue(menu.waitForExistence(timeout: 5) && menu.isHittable, app.debugDescription)
+        }
+    }
+    #endif
+
     func testFilterChipsAndReviewControls() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

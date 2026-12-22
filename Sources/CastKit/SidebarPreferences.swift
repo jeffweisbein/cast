@@ -10,6 +10,9 @@ public struct SidebarPreferences: Codable, Equatable, Sendable {
     public var chats: [String: ChatSidebarPreference]?
     public var pendingChats: [String: ChatSidebarPreference]?
     public var syncAccount: String?
+    public var projectIcons: [String: Data]?
+    // Empty data represents an explicit reset waiting for acknowledgement.
+    public var pendingProjectIcons: [String: Data]?
     public var migratedChats: Bool?
     public static let chatPreferenceKey = "cast.chats.sidebar.v1"
 
@@ -92,7 +95,11 @@ public struct ChatSidebarPreference: Codable, Equatable, Sendable {
         hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         title = try c.decodeIfPresent(String.self, forKey: .title)
-        rank = try c.decodeIfPresent(Double.self, forKey: .rank)
+        if let legacy = try? c.decode(Bool.self, forKey: .rank) {
+            rank = legacy ? 1 : 0
+        } else {
+            rank = try c.decodeIfPresent(Double.self, forKey: .rank)
+        }
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)

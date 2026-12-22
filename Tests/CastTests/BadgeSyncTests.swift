@@ -19,6 +19,57 @@ final class BadgeSyncTests: XCTestCase {
         if let lastReadAt { value["lastReadAt"] = lastReadAt }
         return try JSONDecoder().decode(SessionRow.self, from: JSONSerialization.data(withJSONObject: value))
     }
+    @MainActor func testUnconfirmedCountAndDuplicateLiveEvents() throws {
+        let store = store()
+        store.selectedSessionKey = "agent:main:test"
+        let states: [LocalDeliveryState] = [.pending, .failed, .uncertain, .delivered]
+        var rows = states.enumerated().map { i, state in
+            ChatMessage(id: "local-\(i)", role: "user", blocks: [], timestamp: Double(i), localDeliveryState: state)
+        }
+        store.installOfflineDiagnosticTranscript(rows)
+        XCTAssertEqual(store.unconfirmedMessageCount, 3)
+        let frame = try event()
+        store.handleEvent(frame)
+        let revision = store.transcriptRevision
+        XCTAssertEqual(store.messages.count, 5)
+        XCTAssertEqual(store.unconfirmedMessageCount, 3)
+        store.handleEvent(frame)
+        XCTAssertEqual(store.transcriptRevision, revision)
+        rows[0].localDeliveryState = .delivered
+        store.installOfflineDiagnosticTranscript(rows)
+        XCTAssertEqual(store.unconfirmedMessageCount, 2)
+        store.selectedSessionKey = nil
+        XCTAssertEqual(store.unconfirmedMessageCount, 0)
+    }
+
+    func testPreparedRefreshMatchesCanonicalRowsAndExtendsAfterNewEvents() throws {
+        let text = ChatContentBlock(type: "text", text: "reply", thinking: nil, name: nil,
+                                    mimeType: nil, fileName: nil)
+        let rows = (0..<2_100).map { i in
+            ChatMessage(id: "r-\(i)", role: i.isMultiple(of: 2) ? "assistant" : "user",
+                        blocks: [text], timestamp: Double(i))
+        }
+        let tail = ChatMessage(id: "tail", role: "assistant", blocks: [text], timestamp: 2500)
+        let unchanged = ChatStore.prepareLatest(Array(rows.suffix(200)), current: rows,
+                                                pendingEchoes: [], showsAgentWork: true)
+        XCTAssertNil(unchanged.changed)
+        XCTAssertNil(unchanged.render)
+        for showWork in [true, false] {
+            let result = ChatStore.prepareLatest([tail], current: rows, pendingEchoes: [], showsAgentWork: showWork)
+            let render = try XCTUnwrap(result.render)
+            XCTAssertEqual(result.changed, rows + [tail])
+            XCTAssertEqual(render.items, TranscriptBuilder.items(from: rows + [tail], showAgentWork: showWork))
+            if showWork {
+                var builder = try XCTUnwrap(render.builder)
+                var items = render.items
+                let extra = ChatMessage(id: "extra", role: "user", blocks: [text], timestamp: 3000)
+                builder.append(extra)
+                builder.materialize(into: &items)
+                XCTAssertEqual(items, TranscriptBuilder.items(from: rows + [tail, extra]))
+            } else { XCTAssertNil(render.builder) }
+        }
+    }
+
     @MainActor func testToolsAndSystemEventsDoNotInflateUnread() throws {
         let store = store()
         for role in ["toolResult", "system", "user"] { store.handleEvent(try event(role: role, id: role)) }

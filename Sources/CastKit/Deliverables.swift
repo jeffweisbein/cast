@@ -73,6 +73,8 @@ public enum DeliverableScanner {
         let pattern = #"\[([^\]]+)\]\((<[^>]+>|[^\s\)]+)\)"#
         let regex = try? NSRegularExpression(pattern: pattern)
         for message in messages where message.role == "assistant" {
+            // A superseded detached scan must not keep walking a huge old chat.
+            if Task.isCancelled { return [] }
             results.append(contentsOf: message.managedAttachments.map {
                 $0.deliverable(sessionKey: sessionKey, messageID: message.id, sharedAt: message.timestamp)
             })

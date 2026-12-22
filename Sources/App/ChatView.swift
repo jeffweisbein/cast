@@ -36,6 +36,7 @@ enum TranscriptLayoutStrategy: String, CaseIterable {
 /// Test instrumentation: counts `ChatView` body evaluations so render-isolation
 /// regressions are measured directly. Absent from release builds.
 enum ChatViewRenderProbe {
+    static var composerEvaluated: (() -> Void)?
     static var bodyEvaluated: (() -> Void)?
 }
 #endif
@@ -137,7 +138,15 @@ struct ChatView: View {
     @State private var showingApprovals = false
     @State private var previewURL: URL?
     @State private var documentLink: DocumentLink?
-    @State private var nearBottom = true
+    @State private var transcriptScrollable = false
+    @State private var gestureStart: TranscriptScrollReading?
+    #if os(iOS)
+    @State private var suspendedReadingID: String?
+    #endif
+
+    private var canAutoFollow: Bool {
+        self.followState.followsLatest && self.gestureStart == nil && self.focusedSearchItemID == nil
+    }
     @State private var atBottom = true
     @State private var followState = TranscriptFollowState()
     /// Eager transcripts (macOS) open on a small first-paint window and grow it in steps;
@@ -174,7 +183,6 @@ struct ChatView: View {
     /// Bounded so a transcript that genuinely cannot reach its own tail stops trying instead
     /// of re-scrolling on every geometry callback forever.
     @State private var reanchorAttempts = 0
-    @State private var needsForegroundReanchor = false
     static let reanchorAttemptLimit = 3
     @FocusState private var composerFocused: Bool
     #if os(iOS)
@@ -257,7 +265,6 @@ struct ChatView: View {
         // A deep search must not expand an eager Mac transcript to tens of thousands
         // of rows. Show a bounded neighborhood until the reader chooses Latest.
         if index < windowSelection.range.lowerBound { focusedSearchItemID = itemID }
-        nearBottom = false
         followState.scrollPhaseChanged(userDriven: true, isNearBottom: false)
         store.searchFocusMessageID = nil
         store.searchFocusExcerpt = nil
@@ -274,6 +281,7 @@ struct ChatView: View {
     /// session, the "Latest" pill, and the frame changes the anchor role does not observe.
     private func scrollToBottom(animated: Bool = true) {
         navigationJumpVersion += 1
+        self.gestureStart = nil
         focusedSearchItemID = nil
         // Reveal the real tail before requesting movement. If already at the frozen
         // window's bottom, no geometry callback would arrive to unpin it later.
@@ -283,11 +291,9 @@ struct ChatView: View {
             self.transcriptWindow.reset()
         }
         guard self.scenePhase == .active else {
-            self.needsForegroundReanchor = true
             CastLifecycleDiagnostics.scrollRequested(deferred: true)
             return
         }
-        self.needsForegroundReanchor = false
         CastLifecycleDiagnostics.scrollRequested(deferred: false)
         if animated {
             withAnimation(.easeOut(duration: 0.15)) { self.requestScroll { $0.scrollTo(edge: .bottom) } }
@@ -433,7 +439,7 @@ struct ChatView: View {
         // streamed deltas all re-anchor here with no timer of ours. Suppressed while the
         // reader is not following the tail, so prepending an older history page — or the
         // "Show Earlier" window expansion — cannot yank them back down.
-        .defaultScrollAnchor(self.followState.followsLatest ? .bottom : nil, for: .sizeChanges)
+        .defaultScrollAnchor(self.canAutoFollow ? .bottom : nil, for: .sizeChanges)
         .scrollDismissesKeyboard(.interactively)
         .background(Theme.canvas)
         #if os(macOS)
@@ -441,7 +447,7 @@ struct ChatView: View {
             var state = self.followState
             if TranscriptNavigation.shouldResumeForWheel(scrollingUp: scrollingUp, atBottom: atBottom, focused: focusedSearchItemID != nil) {
                 state.resume()
-            } else {
+            } else if scrollingUp && self.transcriptScrollable {
                 state.scrollPhaseChanged(userDriven: true, isNearBottom: false)
             }
             if state != self.followState { self.followState = state }
@@ -465,35 +471,43 @@ struct ChatView: View {
                 contentHeight: geometry.contentSize.height,
                 offset: geometry.contentOffset.y)
         } action: { previous, reading in
-            guard focusedSearchItemID == nil else {
-                if nearBottom { nearBottom = false }
-                return
-            }
-            guard let isNear = reading.isNearBottom else { return }
+            guard self.scenePhase != .background, focusedSearchItemID == nil,
+                  let isNear = reading.isNearBottom else { return }
+            #if os(macOS)
+            let scrollable = reading.contentHeight > reading.containerHeight + 1
+            if self.transcriptScrollable != scrollable { self.transcriptScrollable = scrollable }
+            #endif
             // Geometry also moves when rows/media settle. On macOS real wheel intent is
             // observed above; treating those layout shifts as input incorrectly pauses a
             // completely untouched transcript.
             #if os(macOS)
             let readerScrolledAway = false
+            let reachedTail = reading.isAtBottom && (reading.offset >= previous.offset || !previous.isAtBottom)
             #else
-            let readerScrolledAway = reading.indicatesReaderScroll(from: previous)
+            // Dismissing the keyboard on Home can expose the bottom without a
+            // single scroll. Only a gesture toward the end resumes a reader.
+            let reachedTail = self.gestureStart.map { reading.returnedToTail(from: $0) } ?? false
+            let readerScrolledAway = self.gestureStart.map { reading.movedIntoHistory(from: $0) } ?? false
             #endif
-            if self.nearBottom != isNear { self.nearBottom = isNear }
             if self.atBottom != reading.isAtBottom { self.atBottom = reading.isAtBottom }
             // Geometry samples arrive on every scrolled pixel and every content growth. Writing
             // `@State` for each one re-evaluated this whole view, rows included, mid-scroll.
             var followState = self.followState
             followState.geometryChanged(
-                isNearBottom: reading.isAtBottom && reading.offset >= previous.offset,
+                isNearBottom: reachedTail,
                 readerScrolledAway: readerScrolledAway)
             if followState != self.followState { self.followState = followState }
             self.syncFollowAnchor()
+            // Eager stacks have no estimated rows to settle. On Mac the native
+            // tail anchor already corrects the document frame. A second request
+            // here rebuilds the entire chat on each line of a streamed reply.
+            guard self.layoutStrategy.usesLazyTranscript else { return }
             if isNear {
                 if self.reanchorAttempts != 0 { self.reanchorAttempts = 0 }
             } else if TranscriptReanchorPolicy.shouldNudge(
                 previous: previous,
                 current: reading,
-                followsLatest: self.followState.followsLatest,
+                followsLatest: self.canAutoFollow,
                 attempts: self.reanchorAttempts,
                 limit: Self.reanchorAttemptLimit)
             {
@@ -526,14 +540,13 @@ struct ChatView: View {
     /// here re-evaluated every transcript row — an eager stack on macOS — once per streamed
     /// token, and that main-thread work is what queued the reader's keystrokes behind it.
     private func followTail(_ change: TranscriptTailFollower.Change) async {
-        guard self.followState.followsLatest, self.focusedSearchItemID == nil else { return }
+        guard self.canAutoFollow else { return }
         // Let the new rows enter layout first. Recheck intent afterwards: a wheel
         // gesture or search during this yield must cancel the automatic movement.
         await Task.yield()
         guard !Task.isCancelled,
               self.store.selectedSessionKey == change.sessionKey,
-              self.followState.followsLatest,
-              self.focusedSearchItemID == nil else { return }
+              self.canAutoFollow else { return }
         // A token only grows the live tail, which the size-change anchor already holds at
         // the bottom. Requesting a scroll anyway writes view state, and that write
         // re-evaluates the whole transcript for no visible change.
@@ -564,7 +577,7 @@ struct ChatView: View {
         WindowGrowthTrigger(
             sessionKey: self.store.selectedSessionKey,
             needsGrowth: self.currentTranscriptWindow.needsStagedGrowth,
-            followsLatest: self.followState.followsLatest,
+            followsLatest: self.canAutoFollow,
             isSearching: self.focusedSearchItemID != nil,
             // A cold open publishes an empty transcript first. Growing against it would
             // spend the staging before the rows that need it arrive.
@@ -626,28 +639,35 @@ struct ChatView: View {
         .onChange(of: store.transcriptRevision) { _, _ in
             Task { @MainActor in await Task.yield(); focusSearchMatch() }
         }
-        .onScrollPhaseChange { _, phase in
-            #if !os(macOS)
-            let userDriven: Bool
-            switch phase {
-            case .tracking, .interacting, .decelerating:
-                userDriven = true
-            case .idle, .animating:
-                userDriven = false
-            @unknown default:
-                userDriven = false
+        // Touch tracking, deceleration and layout phases alone are not evidence
+        // of reading history. Use actual movement above, or explicit navigation.
+        #if !os(macOS)
+        .onScrollPhaseChange { _, phase, context in
+            let geometry = context.geometry
+            let reading = TranscriptScrollReading(containerHeight: geometry.containerSize.height,
+                contentHeight: geometry.contentSize.height, offset: geometry.contentOffset.y)
+            if phase == .tracking || phase == .interacting || phase == .decelerating {
+                if self.gestureStart == nil { self.gestureStart = reading }
+            } else if let start = self.gestureStart {
+                self.gestureStart = nil
+                // The last geometry sample can arrive after the phase transition.
+                if reading.returnedToTail(from: start), self.focusedSearchItemID == nil {
+                    self.followState.resume()
+                    self.syncFollowAnchor()
+                } else if reading.movedIntoHistory(from: start) {
+                    self.followState.geometryChanged(isNearBottom: false, readerScrolledAway: true)
+                    self.syncFollowAnchor()
+                } else if self.canAutoFollow && !reading.isAtBottom {
+                    self.scrollToBottom(animated: false)
+                }
             }
-            var state = self.followState
-            state.scrollPhaseChanged(userDriven: userDriven, isNearBottom: self.nearBottom)
-            if state != self.followState { self.followState = state }
-            self.syncFollowAnchor()
-            #endif
-            // macOS intent is owned by TranscriptWheelObserver. SwiftUI also emits
-            // phases during layout/programmatic movement; those must not freeze the
-            // reading window and hide new messages behind the Latest button.
         }
+        #endif
         .overlay(alignment: .bottom) {
-            if !self.followState.followsLatest || !self.nearBottom {
+            // atBottom changes as every streamed line is laid out. Reading it
+            // here redraws the whole transcript; a near-tail sample already
+            // resets reanchorAttempts, so only observe exhausted recovery.
+            if !self.followState.followsLatest || self.reanchorAttempts >= Self.reanchorAttemptLimit {
                 let missed = self.missedMessageCount
                 Button {
                     self.followState.resume()
@@ -680,7 +700,8 @@ struct ChatView: View {
             let tailID = self.store.messages.last?.id
             let tailChanged = tailID != self.lastTailID
             self.lastTailID = tailID
-            if tailChanged, self.store.messages.last?.isUser == true {
+            if tailChanged, let tail = self.store.messages.last, tail.isUser,
+               tail.localIdempotencyKey != nil {
                 // I just sent: always follow, wherever I was reading.
                 self.followState.resume()
                 self.followAnchorID = nil
@@ -693,7 +714,7 @@ struct ChatView: View {
             // A detached composer changes the scroll view's actual frame instead of its
             // safe-area proposal, and a frame change is not a content size change — the
             // `.sizeChanges` anchor above never sees it.
-            if self.followState.followsLatest {
+            if self.canAutoFollow {
                 self.scrollToBottom(animated: false)
             }
         }
@@ -701,12 +722,15 @@ struct ChatView: View {
             CastLifecycleDiagnostics.composerFocusChanged(focused: focused)
             // Same shape as the attachment case: the keyboard shrinks the scroll view's real
             // frame, so without this the newest row slides out of view and stays there.
-            guard self.followState.followsLatest else { return }
+            guard self.canAutoFollow else { return }
             self.scrollToBottom(animated: false)
         }
         .onChange(of: self.store.selectedSessionKey) {
-            self.nearBottom = true
+            #if os(iOS)
+            self.suspendedReadingID = nil
+            #endif
             self.atBottom = true
+            self.gestureStart = nil
             self.followState.resume()
             self.followAnchorID = nil
             self.reanchorAttempts = 0
@@ -719,15 +743,15 @@ struct ChatView: View {
             self.restartTranscriptWindow()
             self.readingWindowStartID = nil
             self.readingWindowEndID = nil
-            if self.followState.followsLatest {
+            if self.canAutoFollow {
                 self.scrollToBottom(animated: false)
             }
         }
         .onAppear {
             // Reopening a session Cast already has cached rows for populates `messages`
             // before this view appears, so no transcript change follows to re-anchor.
-            self.nearBottom = true
             self.atBottom = true
+            self.gestureStart = nil
             self.followState.resume()
             self.followAnchorID = nil
             self.reanchorAttempts = 0
@@ -737,13 +761,22 @@ struct ChatView: View {
             self.lastTailID = self.store.messages.last?.id
             self.scrollToBottom(animated: false)
         }
-        .onChange(of: self.scenePhase) { _, phase in
-            guard phase == .active,
-                  self.followState.followsLatest,
-                  self.needsForegroundReanchor
-            else { return }
-            // Exactly one deferred mutation after activation; no scroll-position writes
-            // occur while UIKit is backgrounded or transitioning through inactive.
+        .onChange(of: self.scenePhase) { previous, phase in
+            #if os(iOS)
+            if previous == .active {
+                self.suspendedReadingID = self.followState.followsLatest ? nil : self.topVisibleItemID
+            }
+            if phase == .active, let anchor = self.suspendedReadingID {
+                self.suspendedReadingID = nil
+                if !self.followState.followsLatest, self.visibleItems.contains(where: { $0.id == anchor }) {
+                    self.requestScroll { $0.scrollTo(id: anchor, anchor: .top) }
+                }
+            }
+            #endif
+            // Suspended views need not receive a scroll request. Reassert the
+            // live position even when the history merge has already completed.
+            self.gestureStart = nil
+            guard phase == .active, self.canAutoFollow else { return }
             self.scrollToBottom(animated: false)
         }
     }
@@ -770,7 +803,7 @@ struct ChatView: View {
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height.rounded()
                     } action: { _ in
-                        guard self.followState.followsLatest else { return }
+                        guard self.canAutoFollow else { return }
                         self.scrollToBottom(animated: false)
                     }
                     #endif
@@ -927,7 +960,7 @@ struct ChatView: View {
                 .accessibilityHidden(true)
         }
         .onChange(of: self.usesShortLayout) { _, _ in
-            guard self.followState.followsLatest else { return }
+            guard self.canAutoFollow else { return }
             self.scrollToBottom(animated: false)
         }
         #endif
@@ -1001,7 +1034,7 @@ struct ChatView: View {
             focusedSearchItemID = id
         } else { navigationNotice = "That reading place is no longer in the loaded conversation."; return }
         followState.scrollPhaseChanged(userDriven: true, isNearBottom: false)
-        nearBottom = false; atBottom = false
+        atBottom = false
         Task { @MainActor in
             await Task.yield()
             guard session == store.selectedSessionKey, version == navigationJumpVersion else { return }
@@ -1138,7 +1171,7 @@ struct ChatView: View {
             .equatable()
         case let .group(group):
             let activity = group.isUser ? nil
-                : self.store.replyActivityIndex.activity(inGroupMessageIDs: group.messages.lazy.map(\.id))
+                : self.store.activityForGroup(group.messages)
             MessageGroupView(
                 group: group,
                 agentName: self.store.agentDisplayName,
@@ -1446,6 +1479,39 @@ private struct PendingAttentionControl: View, Equatable {
     }
 }
 
+#if os(iOS)
+/// The field observes every edit. The surrounding photo picker, menus and voice
+/// controls only need to know when the draft crosses the sendable boundary.
+/// Bind each editor to its own session so a late edit can't overwrite another chat.
+@MainActor
+@Observable
+final class IOSComposerDraft {
+    private let store: ChatStore
+    let sessionKey: String?
+    private(set) var hasContent: Bool
+    var text: String {
+        didSet {
+            let sendable = Self.containsContent(text)
+            if hasContent != sendable { hasContent = sendable }
+            if let sessionKey { store.setDraft(text, forSession: sessionKey) }
+        }
+    }
+
+    init(store: ChatStore) {
+        self.store = store
+        let key = store.selectedSessionKey
+        self.sessionKey = key
+        let saved = key.map { store.draft(forSession: $0) } ?? ""
+        self.text = saved
+        self.hasContent = Self.containsContent(saved)
+    }
+
+    private static func containsContent(_ text: String) -> Bool {
+        text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil
+    }
+}
+#endif
+
 struct Composer: View, Equatable {
     let store: ChatStore
     var allowsSending = true
@@ -1460,7 +1526,17 @@ struct Composer: View, Equatable {
     /// Imports chosen but not yet attached. Owned per store rather than per view, so it
     /// survives leaving and reopening a conversation.
     private let imports: ComposerImportQueue
+    #if os(iOS)
+    @State private var editorDraft: IOSComposerDraft
+    private var draft: String {
+        get { self.editorDraft.text }
+        nonmutating set { self.editorDraft.text = newValue }
+    }
+    private var hasDraftContent: Bool { self.editorDraft.hasContent }
+    #else
     @State private var draft = ""
+    private var hasDraftContent: Bool { !self.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    #endif
     @State private var importing = false
     @State private var importTarget: ChatStore.AttachmentDraftTarget?
     @State private var confirmingDelivery = false
@@ -1498,6 +1574,9 @@ struct Composer: View, Equatable {
         self._focused = focused
         self.focusSnapshot = focused.wrappedValue
         self._model = State(wrappedValue: ComposerModel(store: store))
+        #if os(iOS)
+        self._editorDraft = State(wrappedValue: IOSComposerDraft(store: store))
+        #endif
         self.storeIdentity = ObjectIdentifier(store)
         self.imports = ComposerImportQueue.queue(for: store)
     }
@@ -1549,7 +1628,7 @@ struct Composer: View, Equatable {
 
     private var sendDisabled: Bool {
         !self.allowsSending || self.dictation.phase != .idle || self.waitingForImports
-            || (self.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (!self.hasDraftContent
                 && self.model.pendingAttachments.isEmpty)
     }
 
@@ -1578,7 +1657,10 @@ struct Composer: View, Equatable {
     #endif
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        #if DEBUG
+        ChatViewRenderProbe.composerEvaluated?()
+        #endif
+        return VStack(alignment: .leading, spacing: 4) {
             self.inputCard
         }
         .padding(.horizontal, 12)
@@ -1609,10 +1691,12 @@ struct Composer: View, Equatable {
             self.desktopAccess.stop()
             #endif
         }
+        #if os(macOS)
         .onChange(of: self.draft) { _, text in
             guard let key = self.model.selectedSessionKey else { return }
             self.store.setDraft(text, forSession: key)
         }
+        #endif
         .onChange(of: self.voiceRecorder.failureMessage) { _, message in
             guard let message else { return }
             self.store.showError(message)
@@ -1808,6 +1892,8 @@ struct Composer: View, Equatable {
                         .opacity(capturing ? 0 : 1)
                         .allowsHitTesting(!capturing)
                         .accessibilityHidden(capturing)
+                    } else if !capturing {
+                        ComposerModelName(store: self.store)
                     }
                     Spacer(minLength: 0)
                     Button { self.focused = false } label: {
@@ -1922,21 +2008,23 @@ struct Composer: View, Equatable {
     }
 
     private var messageField: some View {
-        TextField("Message the fleet…", text: self.$draft, axis: .vertical)
-            .accessibilityIdentifier("composer-message-field")
-            .textFieldStyle(.plain)
-            .lineLimit(self.draftLineRange)
-            // Keep the empty field at its intrinsic one-line height inside the
-            // detached VStack. It still grows through the line-limit range, and
-            // Dynamic Type remains free to increase each line's intrinsic height.
-            .fixedSize(horizontal: false, vertical: true)
+        IOSDraftField(editor: self.editorDraft)
             .focused(self.$focused)
             .onSubmit { self.sendDraft() }
-            .onAppear {
-                self.focused = true
-                self.installDiagnosticDraftIfRequested()
-            }
+            .onAppear { self.focused = true }
+            .lineLimit(self.draftLineRange)
             .padding(.vertical, 8)
+    }
+
+    private struct IOSDraftField: View {
+        @Bindable var editor: IOSComposerDraft
+
+        var body: some View {
+            TextField("Message the fleet…", text: $editor.text, axis: .vertical)
+                .accessibilityIdentifier("composer-message-field")
+                .textFieldStyle(.plain)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
     #endif
 
@@ -2000,6 +2088,8 @@ struct Composer: View, Equatable {
                             .opacity(capturing ? 0 : 1)
                             .allowsHitTesting(!capturing)
                             .accessibilityHidden(capturing)
+                    } else if !capturing {
+                        ComposerModelName(store: self.store)
                     }
                     Spacer(minLength: 0)
                     if self.allowsSending {
@@ -2167,8 +2257,12 @@ struct Composer: View, Equatable {
     }
 
     private func restoreDraft() {
+        #if os(iOS)
+        self.editorDraft = IOSComposerDraft(store: self.store)
+        #else
         guard let key = self.model.selectedSessionKey else { return }
         self.draft = self.store.draft(forSession: key)
+        #endif
     }
 
     private func installDiagnosticDraftIfRequested() {

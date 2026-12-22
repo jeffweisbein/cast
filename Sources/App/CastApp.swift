@@ -73,7 +73,7 @@ struct CastApp: App {
             #elseif DEBUG
             // Offline visual fixture for the result-review design; never compiled into Release.
             if let scene = ResultDesignFixture.scene(from: ProcessInfo.processInfo.environment) {
-                ResultDesignFixtureView(scene: scene)
+                ResultDesignFixtureView(scene: scene).tint(CastBrand.accent)
             } else {
                 self.normalContent
             }
@@ -107,7 +107,26 @@ struct CastApp: App {
         #endif
     }
 
-    private var normalContent: some View {
+    #if os(iOS)
+    @AppStorage(WorkspaceDisclosure.key) private var acceptedSharing = false
+    #endif
+
+    @ViewBuilder private var normalContent: some View {
+        #if os(iOS)
+        if !acceptedSharing && !manager.profiles.isEmpty {
+            ExistingWorkspacePermission(hosts: Array(Set(manager.profiles.compactMap { $0.gatewayURL.host })).sorted()) {
+                manager.allowSharing()
+                Task { await manager.refreshAllAfterActivation() }
+            }
+        } else {
+            connectedContent
+        }
+        #else
+        connectedContent
+        #endif
+    }
+
+    private var connectedContent: some View {
         ContentView()
             .environmentObject(self.manager)
             .task {
@@ -121,6 +140,9 @@ struct CastApp: App {
                 NativeNotificationResponseRouter.shared.consumePendingDestination()
                 self.manager.setApplicationActive(self.scenePhase == .active)
                 await self.manager.reconcileDeliveredNotifications()
+                #if os(iOS)
+                guard !self.manager.sharingPaused else { return }
+                #endif
                 self.manager.start()
                 await NativePushRegistration.shared.registerIfAuthorized()
                 #if os(iOS)
@@ -131,6 +153,9 @@ struct CastApp: App {
                 self.manager.syncRemoteNotificationPreferences()
             }
             .onChange(of: self.scenePhase) { _, phase in
+                #if os(iOS)
+                guard !self.manager.sharingPaused else { return }
+                #endif
                 self.manager.setApplicationActive(phase == .active)
                 switch phase {
                 case .active:

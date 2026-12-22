@@ -92,6 +92,10 @@ struct PairWorkspaceView: View {
     @State private var gatewayURL = "wss://"
     @State private var token = ""
     @State private var showingScanner = false
+    @State private var confirmationHost: String?
+    #if os(iOS)
+    @AppStorage(WorkspaceDisclosure.key) private var acceptedSharing = false
+    #endif
     @State private var errorText: String?
     @State private var connectingWorkspaceID: String?
     @State private var connectionSucceeded = false
@@ -99,11 +103,13 @@ struct PairWorkspaceView: View {
     init(
         manager: WorkspaceManager,
         initialConnectingWorkspaceID: String? = nil,
+        initialSetupCode: String = "",
         onFinished: (() -> Void)? = nil)
     {
         self.manager = manager
         self.onFinished = onFinished
         self._connectingWorkspaceID = State(initialValue: initialConnectingWorkspaceID)
+        self._setupCode = State(initialValue: initialSetupCode)
     }
 
     var body: some View {
@@ -137,13 +143,20 @@ struct PairWorkspaceView: View {
                 }
                 if self.connectingWorkspaceID == nil {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Connect") { self.connect() }
+                        Button("Connect") { self.requestConnection() }
                             .fontWeight(.semibold)
                             .disabled(!self.canConnect)
                     }
                 }
             }
             #if os(iOS)
+            .alert("Share with " + (self.confirmationHost ?? "this gateway") + "?", isPresented: Binding(
+                get: { self.confirmationHost != nil },
+                set: { if !$0 { self.confirmationHost = nil } }
+            )) {
+                Button("Allow and Connect") { self.connect() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text(WorkspaceDisclosure.notice) }
             .sheet(isPresented: self.$showingScanner) {
                 QRScannerView { code in
                     self.setupCode = code
@@ -166,13 +179,19 @@ struct PairWorkspaceView: View {
                     Text("Gateway token").tag(1)
                 }
                 .pickerStyle(.segmented)
-                .accessibilityHint("Setup code is recommended for most testers.")
+                .accessibilityHint("Use a setup code unless your gateway operator gave you a token.")
             } footer: {
                 Text(self.mode == 0
                     ? "Recommended: generate a short-lived setup code from an authorized OpenClaw Control UI."
                     : "Advanced: use a gateway URL and operator token supplied by its owner.")
             }
 
+            #if os(iOS)
+            Section("Before connecting") {
+                Text(WorkspaceDisclosure.notice).font(.callout)
+                WorkspaceDisclosure.links
+            }
+            #endif
             Section("Workspace") {
                 TextField("Name", text: self.$name)
                     .textContentType(.organizationName)
@@ -237,7 +256,24 @@ struct PairWorkspaceView: View {
             && !self.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func requestConnection() {
+        #if os(iOS)
+        do {
+            let url = self.mode == 0
+                ? try GatewaySetupPayload.decode(setupCode: self.setupCode).url
+                : try GatewaySetupPayload.validateManualURL(self.gatewayURL)
+            guard let host = url.host else { throw PairingError.invalidCode }
+            self.confirmationHost = host
+        } catch { self.errorText = PairingError.userFacingMessage(for: error) }
+        #else
+        self.connect()
+        #endif
+    }
+
     private func connect() {
+        #if os(iOS)
+        self.acceptedSharing = true
+        #endif
         do {
             if self.mode == 0 {
                 self.connectingWorkspaceID = try self.manager.pair(
@@ -484,6 +520,10 @@ struct OnboardingView: View {
                 title: "Direct and private by design",
                 message: "Credentials and device identity stay in Keychain. Cast connects directly to the gateway URL you configure; conversations come from that gateway and may be cached locally for continuity.")
             {
+                #if os(iOS)
+                Text(WorkspaceDisclosure.notice).font(.callout)
+                WorkspaceDisclosure.links
+                #endif
                 Text("Setup codes are short-lived. If one expires, generate a fresh code and try again.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -653,6 +693,42 @@ struct QRScannerView: UIViewControllerRepresentable {
                     return
                 }
             }
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+enum WorkspaceDisclosure {
+    static let key = "cast.workspaceSharing.v1"
+    static let notice = "Your gateway receives messages, files, voice notes and approvals you send. Its operator may share them with third-party AI providers, which may retain personal data. Check which providers your operator uses before connecting. Choose Pause All Workspaces in the Chats menu to stop new sharing."
+    @ViewBuilder static var links: some View {
+        Link("Privacy Policy", destination: URL(string: "https://castdispatch.com/privacy")!)
+        Link("Cast Support", destination: URL(string: "https://castdispatch.com/support")!)
+    }
+}
+
+struct ExistingWorkspacePermission: View {
+    let hosts: [String]
+    let allow: () -> Void
+    @State private var demo = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Your gateways") {
+                    ForEach(hosts, id: \.self) { host in Text(verbatim: host) }
+                }
+                Section("Before reconnecting") {
+                    Text(WorkspaceDisclosure.notice)
+                    WorkspaceDisclosure.links
+                }
+                Section {
+                    Button("Allow and Reconnect", action: allow)
+                    Button("Stay Offline and Try Demo") { demo = true }
+                } footer: { Text("Your saved workspaces stay offline until you allow sharing.") }
+            }
+            .navigationTitle("Workspace privacy")
+            .sheet(isPresented: $demo) { DemoWorkspaceView() }
         }
     }
 }

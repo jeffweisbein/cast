@@ -386,6 +386,28 @@ final class OrangeWorkspacePreviewTests: XCTestCase {
 
     // MARK: Reply activity
 
+    func testDisplayedTurnMatchesWholeHistoryAcrossAnchorsAndInvisibleUserRows() {
+        let rows = [
+            self.tool("Read", callID: "a", id: "tool0"),
+            self.text("No prior prompt", id: "a0"),
+            self.text("First prompt", role: "user", id: "u1"),
+            self.text("Checking", id: "a1"),
+            self.tool("bash", callID: "b", id: "tool1", args: ["command": "date"]),
+            self.toolResult(id: "r1", role: "user"),
+            self.text("Done", id: "a2"),
+            self.tool("Read", callID: "c", id: "tool2"),
+            self.text("Next prompt", role: "user", id: "u2"),
+            self.text("No tools", id: "a3")
+        ]
+        let full = ReplyActivityIndex.build(from: rows)
+        for id in ["a0", "a1", "a2", "a3", "missing"] {
+            let range = ReplyActivityIndex.turnRange(containing: id, in: rows)
+            let turn = range.map { ReplyActivityIndex.build(from: Array(rows[$0])) }
+            XCTAssertEqual(turn?.activity(id: id), full.activity(id: id))
+        }
+        XCTAssertEqual(full.activity(id: "a2")?.records.count, 2)
+    }
+
     func testActivityBelongsOnlyToItsOwnTurnAndAnchorsOnTheFinalReply() throws {
         let index = ReplyActivityIndex.build(from: [
             self.text("Fix the build", role: "user", id: "u1"),

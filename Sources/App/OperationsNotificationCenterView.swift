@@ -5,6 +5,8 @@ struct OperationsNotificationCenterView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var authorizationMessage: String?
+    @State private var testing = false
+    @State private var receipt: String?
 
     private var records: [NotificationDeliveryRecord] {
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -20,20 +22,37 @@ struct OperationsNotificationCenterView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Task completion alerts") {
+                Section("Reminders and task alerts") {
                     #if os(iOS)
-                    Toggle("Notify me when tasks finish", isOn: Binding(
-                        get: { self.store.remotePushEnabled },
-                        set: { enabled in Task { await self.store.setRemotePushEnabled(enabled) } }))
-                    if self.store.remotePushManagedElsewhere {
-                        Button("Use this workspace for task alerts") {
-                            Task { await self.store.setRemotePushEnabled(true) }
+                    if self.store.supportedPushRelay || self.store.remotePushEnabled {
+                        Text("Cast sends generic alerts through its relay and Apple. Your chat text stays out of notifications.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Toggle("Notify me about reminders and finished tasks", isOn: Binding(
+                            get: { self.store.remotePushEnabled },
+                            set: { enabled in Task { await self.store.setRemotePushEnabled(enabled) } }))
+                        if self.store.remotePushManagedElsewhere {
+                            Button("Use this workspace for notifications") {
+                                Task { await self.store.setRemotePushEnabled(true) }
+                            }
                         }
+                        if store.remotePushReady && store.gatewayMethods.contains("push.native.test") {
+                            Button(testing ? "Sending…" : "Send Test Notification") {
+                                testing = true
+                                receipt = nil
+                                Task {
+                                    receipt = await store.sendPushTest()
+                                    testing = false
+                                }
+                            }.disabled(testing)
+                            if let receipt { Text(receipt).font(.footnote) }
+                        }
+                        Text(self.store.remotePushStatus)
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("Connect to a workspace with Cast Push enabled. If you manage the gateway, install the Cast Push plugin. You can still check updates here.")
                     }
-                    Text(self.store.remotePushStatus)
-                        .font(.caption).foregroundStyle(.secondary)
                     #else
-                    Text("Get an alert when a task finishes while you are away from its chat. Keep Cast running and connected. Muted chats do not send alerts.")
+                    Text("Get an alert when a reminder arrives or a task finishes while you are away from its chat. Keep Cast running and connected. Reminder alerts require a compatible workspace. Muted chats do not send alerts.")
                     #endif
                 }
                 if let authorizationMessage {
@@ -47,7 +66,7 @@ struct OperationsNotificationCenterView: View {
                     ContentUnavailableView(
                         self.query.isEmpty ? "No notifications yet" : "No matching notifications",
                         systemImage: "bell.slash",
-                        description: Text("Task completions and delivery outcomes appear here."))
+                        description: Text("Reminders, task completions and delivery outcomes appear here."))
                 } else {
                     ForEach(self.records) { record in
                         Button {

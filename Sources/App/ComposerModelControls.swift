@@ -50,7 +50,7 @@ struct ComposerModelIndicator: View {
         case caption
         /// A compact control inside the composer's bottom row (iOS).
         case chip
-        /// Fixed-width entry keeps the typing strip readable at large text sizes.
+        /// Model name beside the settings icon in the bottom row.
         case toolbar
     }
 
@@ -69,7 +69,7 @@ struct ComposerModelIndicator: View {
 
     var body: some View {
         let key = self.store.selectedSessionKey
-        let session = self.store.sessions.first { $0.key == key }
+        let session = self.store.sessions.first { SessionKeyMatcher.matches($0.key, key) }
         let status = ComposerModelStatus(model: session?.model, isConnected: self.isConnected)
         let pending = key.map { self.store.pendingModelChanges[$0] != nil } ?? false
         Button {
@@ -79,18 +79,22 @@ struct ComposerModelIndicator: View {
             case .caption: self.captionLabel(status, pending: pending)
             case .chip: self.chipLabel(status, pending: pending)
             case .toolbar:
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 18))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-                    .opacity(self.isConnected ? 1 : 0.6)
-                    .overlay(alignment: .topTrailing) {
-                        if pending {
-                            Image(systemName: "clock.fill")
-                                .font(.system(size: 9)).foregroundStyle(.orange).padding(3)
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 18))
+                        .overlay(alignment: .topTrailing) {
+                            if pending { Image(systemName: "clock.fill").font(.system(size: 9)).foregroundStyle(.orange) }
                         }
-                    }
+                    Text(status.chipLabel)
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                .opacity(self.isConnected ? 1 : 0.6)
             }
         }
         .buttonStyle(.plain)
@@ -141,5 +145,22 @@ struct ComposerModelIndicator: View {
         .padding(.horizontal, 8)
         .frame(minHeight: ComposerSendGate.minimumHitTarget)
         .contentShape(Rectangle())
+    }
+}
+
+
+/// The quiet composer hides advanced settings, not the current model.
+struct ComposerModelName: View {
+    let store: ChatStore
+
+    var body: some View {
+        let row = store.sessions.first { SessionKeyMatcher.matches($0.key, store.selectedSessionKey) }
+        if let name = SessionModelSheetState.shortName(row?.model) {
+            Text(name)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
     }
 }

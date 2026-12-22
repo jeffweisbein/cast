@@ -10,6 +10,7 @@ struct ContentView: View {
     @EnvironmentObject private var manager: WorkspaceManager
     @State private var showingPairing = false
     @State private var pairingWorkspaceID: String?
+    @State private var linkedCode = ""
 
     var body: some View {
         Group {
@@ -27,12 +28,13 @@ struct ContentView: View {
         }
             .sheet(isPresented: self.$showingPairing, onDismiss: {
                 self.pairingWorkspaceID = nil
+                self.linkedCode = ""
             }) {
                 PairWorkspaceView(
                     manager: self.manager,
-                    initialConnectingWorkspaceID: self.pairingWorkspaceID)
+                    initialConnectingWorkspaceID: self.pairingWorkspaceID, initialSetupCode: self.linkedCode)
                 {
-                    if self.pairingWorkspaceID != nil { self.manager.completeOnboarding() }
+                    if self.pairingWorkspaceID != nil || !self.linkedCode.isEmpty { self.manager.completeOnboarding() }
                 }
             }
             .sheet(isPresented: Binding(
@@ -83,7 +85,13 @@ struct ContentView: View {
         if url.host == "pair",
            let code = components.queryItems?.first(where: { $0.name == "setup" || $0.name == "code" })?.value {
             do {
+                #if os(iOS)
+                _ = try GatewaySetupPayload.decode(setupCode: code)
+                guard !self.showingPairing else { return }
+                self.linkedCode = code
+                #else
                 self.pairingWorkspaceID = try self.manager.pair(name: "Workspace", setupCode: code)
+                #endif
                 self.manager.dismissOnboarding()
                 self.showingPairing = true
             }
@@ -119,6 +127,9 @@ struct UnconfiguredWorkspaceView: View {
         } description: {
             Text("Cast connects directly to an OpenClaw gateway you control. Add a workspace to begin.")
         } actions: {
+            #if os(iOS)
+            WorkspaceDisclosure.links
+            #endif
             Button("Set Up Cast", action: self.startSetup)
                 .buttonStyle(.borderedProminent)
             Button("Try Demo") { self.showingDemo = true }
@@ -135,6 +146,7 @@ struct WorkspaceContentView: View {
     private var sideChatPresentation: Binding<Bool> {
         Binding(get: { store.isSideChatPresented }, set: { store.isSideChatPresented = $0 })
     }
+    @Environment(\.scenePhase) private var workspacePhase
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
     /// Persisted writing mode: the sidebar collapses to a slim rail so a keyboard writer
     /// keeps navigation one click away without giving up the canvas. Only explicit toggles
@@ -143,6 +155,8 @@ struct WorkspaceContentView: View {
     @AppStorage(WorkspaceRailState.storageKey) private var writingRail = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var showingNotificationCenter = false
+    @State private var dismissedPushOffer: String?
+    private var pushOfferKey: String { "cast.push.offered." + store.profile.id }
     @State private var showingActivity = false
     @State private var showingNeedsYou = false
     @State private var showingDeliverables = false
@@ -253,6 +267,26 @@ struct WorkspaceContentView: View {
             }
             .badge(resultsCount)
         }
+        .safeAreaInset(edge: .top) {
+            if store.supportedPushRelay && !store.remotePushEnabled && !store.remotePushManagedElsewhere &&
+                dismissedPushOffer != pushOfferKey && !UserDefaults.standard.bool(forKey: pushOfferKey),
+                case .connected = store.connectionState {
+                HStack {
+                    Button {
+                        UserDefaults.standard.set(true, forKey: pushOfferKey)
+                        dismissedPushOffer = pushOfferKey
+                        showingNotificationCenter = true
+                    } label: {
+                        Label("Set up reminders and task alerts", systemImage: "bell.badge")
+                    }
+                    Spacer()
+                    Button("Not now") {
+                        UserDefaults.standard.set(true, forKey: pushOfferKey)
+                        dismissedPushOffer = pushOfferKey
+                    }.foregroundStyle(.secondary)
+                }.font(.subheadline).padding().background(.regularMaterial)
+            }
+        }
         // Any conversation request (Results, Needs You, notification routes) lands in Chats;
         // the split view below pushes the chat in the same update.
         .onChange(of: self.store.detailNavigationRequest) { _, _ in
@@ -362,6 +396,8 @@ struct WorkspaceContentView: View {
         }
         .background { self.railShortcut }
         .onAppear {
+            self.store.restoreLastChatIfNeeded()
+            if self.store.selectedSessionKey != nil { self.preferredCompactColumn = .detail }
             if self.writingRail, self.railEligible { self.columnVisibility = .detailOnly }
         }
         .onChange(of: self.columnVisibility) { _, visibility in
@@ -382,7 +418,15 @@ struct WorkspaceContentView: View {
         }
         #if os(iOS)
         .onChange(of: preferredCompactColumn) { _, column in
-            if self.horizontalSizeClass == .compact, column == .sidebar { store.selectFromSidebar(nil) }
+            if self.workspacePhase == .active, self.tab == .chats,
+               self.horizontalSizeClass == .compact, column == .sidebar {
+                store.selectFromSidebar(nil)
+            }
+        }
+        .onChange(of: self.workspacePhase) { _, phase in
+            if phase == .active, self.tab == .chats, store.selectedSessionKey != nil {
+                self.preferredCompactColumn = .detail
+            }
         }
         #endif
         .modifier(SideChatInspector(store: self.store, isPresented: self.sideChatPresentation))
@@ -867,6 +911,12 @@ private struct WorkspaceMenuItems: View {
         }
         Divider()
         Button("Pair workspace…", systemImage: "qrcode.viewfinder") { self.showingPairing = true }
+        #if os(iOS)
+        WorkspaceDisclosure.links
+        Button("Pause All Workspaces", systemImage: "pause.circle") {
+            manager.pauseSharing()
+        }
+        #endif
         Button("Cast setup & privacy…", systemImage: "questionmark.circle") { self.manager.presentOnboarding() }
         ShareLink(item: CastLifecycleDiagnostics.diagnosticsExportURL(), preview: SharePreview("Cast Diagnostics")) {
             Label("Export diagnostics…", systemImage: "square.and.arrow.up")
@@ -1160,7 +1210,7 @@ struct WorkspaceRail: View {
         let unread = self.store.unreadCount(for: row.key) > 0 || row.isUnread
         let pinnedKeys = self.store.personalChats.filter { self.store.isSessionPinned($0.key) }.map(\.key)
         let position = pinnedKeys.firstIndex(of: row.key)
-        return RailChatButton(workspace: store.profile.id, row: row, title: title, selected: selected, unread: unread, menuPresented: Binding(
+        return RailChatButton(store: store, workspace: store.profile.id, row: row, title: title, selected: selected, unread: unread, menuPresented: Binding(
             get: { iconMenuKey == row.key }, set: { iconMenuKey = $0 ? row.key : nil }),
             pinActions: RailPinActions(
                 canMoveUp: (position ?? 0) > 0,
@@ -1253,6 +1303,19 @@ enum ChatArtwork {
         return data as Data
     }
 
+    static func compactProjectIcon(_ data: Data) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw CocoaError(.fileReadCorruptFile) }
+        for size in [96, 64, 48, 32] {
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: size]
+            let bytes = NSMutableData()
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                  let destination = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else { continue }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+            if CGImageDestinationFinalize(destination), bytes.length <= 3000 { return bytes as Data }
+        }
+        throw CocoaError(.fileWriteUnknown)
+    }
+
     static func key(workspace: String, session: String) -> String {
         "cast.railIcon." + Data(workspace.utf8).base64EncodedString() + "." + Data(session.utf8).base64EncodedString()
     }
@@ -1286,6 +1349,7 @@ enum ChatArtwork {
 struct ChatPhotoPicker: ViewModifier {
     let iconKey: String?
     @Binding var isPresented: Bool
+    var save: ((Data) throws -> Void)? = nil
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var importFailed = false
 
@@ -1299,7 +1363,8 @@ struct ChatPhotoPicker: ViewModifier {
                       let source = CGImageSourceCreateWithData(bytes as CFData, nil)
                 else { throw CocoaError(.fileReadCorruptFile) }
                 try Task.checkCancellation()
-                UserDefaults.standard.set(try ChatArtwork.thumbnail(from: source), forKey: iconKey)
+                let data = try ChatArtwork.thumbnail(from: source)
+                if let save { try save(data) } else { UserDefaults.standard.set(data, forKey: iconKey) }
             } catch {
                 if !Task.isCancelled { importFailed = true }
             }
@@ -1321,7 +1386,12 @@ struct ChatIconMenuItems: View {
     let choose: (ChatIconSource) -> Void
     @AppStorage private var customIcon: Data
 
-    init(iconKey: String, choose: @escaping (ChatIconSource) -> Void) {
+    let store: ChatStore
+    let scope: String
+
+    init(store: ChatStore, scope: String, iconKey: String, choose: @escaping (ChatIconSource) -> Void) {
+        self.store = store
+        self.scope = scope
         self.choose = choose
         _customIcon = AppStorage(wrappedValue: Data(), iconKey)
     }
@@ -1334,8 +1404,17 @@ struct ChatIconMenuItems: View {
         Button("Choose from Photos…", systemImage: "photo.on.rectangle") { self.choose(.photos) }
         Button("Choose from Files…", systemImage: "folder") { self.choose(.files) }
         #endif
-        if !self.customIcon.isEmpty {
-            Button("Use automatic icon", systemImage: "arrow.counterclockwise") { self.customIcon = Data() }
+        if !customIcon.isEmpty, store.projectIcon(scope) == nil {
+            Button(scope.hasPrefix("chat:") ? "Sync This Icon Across Devices" : "Use This Chat Icon for Project") {
+                do { store.setProjectIcon(try ChatArtwork.compactProjectIcon(customIcon), project: scope, workspace: store.profile.id) }
+                catch { store.showError("Could not read this chat icon.") }
+            }
+        }
+        if !customIcon.isEmpty || store.projectIcon(scope) != nil {
+            Button("Use automatic icon", systemImage: "arrow.counterclockwise") {
+                store.setProjectIcon(Data(), project: scope, workspace: store.profile.id)
+                customIcon = Data()
+            }
         }
     }
 }
@@ -1345,6 +1424,7 @@ struct ChatIconMenuItems: View {
 struct ChatIconPicker: ViewModifier {
     let iconKey: String?
     @Binding var source: ChatIconSource?
+    var save: ((Data) throws -> Void)? = nil
     @State private var importFailed = false
 
     private func presenting(_ kind: ChatIconSource) -> Binding<Bool> {
@@ -1353,7 +1433,7 @@ struct ChatIconPicker: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .modifier(ChatPhotoPicker(iconKey: self.iconKey, isPresented: self.presenting(.photos)))
+            .modifier(ChatPhotoPicker(iconKey: self.iconKey, isPresented: self.presenting(.photos), save: save))
             .fileImporter(isPresented: self.presenting(.files), allowedContentTypes: [.image]) { result in
                 guard let iconKey = self.iconKey else { return }
                 do {
@@ -1361,7 +1441,8 @@ struct ChatIconPicker: ViewModifier {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw CocoaError(.fileReadCorruptFile) }
-                    UserDefaults.standard.set(try ChatArtwork.thumbnail(from: source), forKey: iconKey)
+                    let data = try ChatArtwork.thumbnail(from: source)
+                if let save { try save(data) } else { UserDefaults.standard.set(data, forKey: iconKey) }
                 } catch {
                     if (error as NSError).code != NSUserCancelledError { self.importFailed = true }
                 }
@@ -1375,16 +1456,18 @@ struct ChatIconPicker: ViewModifier {
 struct ChatListArtwork: View {
     let title: String
     let category: String?
+    let projectIcon: Data?
     @AppStorage private var customIcon: Data
 
-    init(workspace: String, row: SessionRow, title: String) {
+    init(workspace: String, row: SessionRow, title: String, projectIcon: Data? = nil) {
+        self.projectIcon = projectIcon
         self.title = title
         self.category = row.category
         _customIcon = AppStorage(wrappedValue: Data(), ChatArtwork.key(workspace: workspace, session: row.key))
     }
 
     var body: some View {
-        if let icon = ChatArtwork.image(custom: customIcon, category: category, title: title) {
+        if let icon = ChatArtwork.image(custom: projectIcon ?? customIcon, category: category, title: title) {
             icon.resizable().scaledToFill().frame(width: 20, height: 20)
                 .clipShape(RoundedRectangle(cornerRadius: 5))
         } else {
@@ -1394,6 +1477,7 @@ struct ChatListArtwork: View {
 }
 
 private struct RailChatButton: View {
+    let store: ChatStore
     let row: SessionRow
     let title: String
     let selected: Bool
@@ -1405,10 +1489,11 @@ private struct RailChatButton: View {
     @State private var iconSource: ChatIconSource?
     private let iconKey: String
 
-    init(workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, menuPresented: Binding<Bool>,
+    init(store: ChatStore, workspace: String, row: SessionRow, title: String, selected: Bool, unread: Bool, menuPresented: Binding<Bool>,
          pinActions: RailPinActions, action: @escaping () -> Void) {
         self.row = row
         self.title = title
+        self.store = store
         self.selected = selected
         self.unread = unread
         self._menuPresented = menuPresented
@@ -1418,8 +1503,8 @@ private struct RailChatButton: View {
         _customIcon = AppStorage(wrappedValue: Data(), ChatArtwork.key(workspace: workspace, session: row.key))
     }
 
-    private var iconActions: some View {
-        ChatIconMenuItems(iconKey: iconKey) { iconSource = $0 }
+    @ViewBuilder private var iconActions: some View {
+        ChatIconMenuItems(store: store, scope: row.iconScope, iconKey: iconKey) { iconSource = $0 }
     }
 
     #if os(macOS)
@@ -1435,8 +1520,14 @@ private struct RailChatButton: View {
     }
     #endif
 
+    private var projectSaver: ((Data) throws -> Void)? {
+        let category = row.iconScope
+        let workspace = store.profile.id
+        return { store.setProjectIcon(try ChatArtwork.compactProjectIcon($0), project: category, workspace: workspace) }
+    }
+
     private var icon: Image? {
-        ChatArtwork.image(custom: customIcon, category: row.category, title: title)
+        ChatArtwork.image(custom: store.projectIcon(row.iconScope) ?? customIcon, category: row.category, title: title)
     }
 
     var body: some View {
@@ -1473,9 +1564,9 @@ private struct RailChatButton: View {
         .modifier(MacHoverHighlight())
         .contextMenu { contextActions }
         #endif
-        .confirmationDialog("Chat icon", isPresented: $menuPresented) { iconActions }
+        .confirmationDialog(row.hasIconProject ? "Project icon" : "Chat icon", isPresented: $menuPresented) { iconActions }
         .accessibilityAction(named: "Change icon") { menuPresented = true }
-        .modifier(ChatIconPicker(iconKey: iconKey, source: $iconSource))
+        .modifier(ChatIconPicker(iconKey: iconKey, source: $iconSource, save: projectSaver))
         .help(title)
         .accessibilityLabel(title)
         .accessibilityValue(unread ? "Unread" : "")

@@ -980,7 +980,7 @@ struct ReplyActivityInspector: View {
 
     @ViewBuilder
     private var content: some View {
-        if let activity = self.store.replyActivityIndex.activity(id: self.replyID) {
+        if let activity = self.store.displayedTurn(containing: self.replyID).activity(id: self.replyID) {
             List {
                 if let prompt = activity.promptExcerpt {
                     Section("Prompt") {

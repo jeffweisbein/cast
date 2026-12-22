@@ -75,6 +75,19 @@ public enum ArtifactTransferPolicy {
         if let current, let listedSize, current != listedSize { throw ArtifactTransferError.changed }
         return current ?? listedSize
     }
+    public static func mediaBytes(_ response: AnyCodable, ref: String, mime: String, size: Int) throws -> Data {
+        guard let assets = response["assets"]?.arrayValue, assets.count == 1,
+              let asset = assets.first, asset["ref"]?.stringValue == ref else { throw ArtifactTransferError.invalid }
+        if asset["error"]?.stringValue == "too_large" { throw ArtifactTransferError.notAttached }
+        guard asset["error"] == nil, asset["mimeType"]?.stringValue == mime,
+              let content = asset["content"]?.stringValue else { throw ArtifactTransferError.unavailable }
+        try validateSize(size, expected: nil)
+        guard content.utf8.count == 4 * ((size + 2) / 3),
+              let bytes = Data(base64Encoded: content) else { throw ArtifactTransferError.changed }
+        try validateSize(bytes.count, expected: size)
+        return bytes
+    }
+
     public static func fileBytes(_ response: AnyCodable) throws -> Data {
         guard let file = response["file"], file["missing"]?.boolValue != true else { throw ArtifactTransferError.unavailable }
         guard file["truncated"]?.boolValue != true, response["truncated"]?.boolValue != true,

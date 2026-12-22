@@ -428,7 +428,7 @@ final class CastCoreTests: XCTestCase {
             Self.fingerprint(extended),
             Self.fingerprint(TranscriptBuilder.items(from: store.messages, showAgentWork: true)))
 
-        // Hiding agent work is a whole-history filter and always rebuilds, and flipping back
+        // Hiding agent work uses its own answer checkpoint, and flipping back
         // must not mistake the discarded builder for an extendable prefix.
         _ = store.transcriptItems(showAgentWork: false)
         XCTAssertNil(store.transcriptBuilderConsumedMessageCount)
@@ -2239,5 +2239,32 @@ final class ComposerModelStatusTests: XCTestCase {
         XCTAssertTrue(status.help.contains("Last reported"))
         XCTAssertEqual(ComposerModelStatus(model: nil, isConnected: false).label,
                        "Model: unavailable · Offline")
+    }
+}
+
+final class GatewayShutdownTests: XCTestCase {
+    func testRetiredClientRejectsHistoryAndCannotRestart() async throws {
+        let config = GatewayClientConfig(
+            url: try XCTUnwrap(URL(string: "ws://127.0.0.1:9")),
+            workspaceID: "test",
+            credential: GatewayCredential(kind: .deviceToken, token: "unused"),
+            deviceCredentialProvider: { nil },
+            onDeviceToken: { _ in },
+            clientId: "cast-tests",
+            platform: "macOS",
+            deviceFamily: "Mac",
+            displayName: "Cast Tests")
+        let client = GatewayClient(config: config, onEvent: { _ in }, onState: { _ in
+            XCTFail("A retired client must not publish a new connection state")
+        })
+        await client.shutdown()
+        await client.start()
+        do {
+            _ = try await client.request(method: "chat.history")
+            XCTFail("Retired client accepted a backfill")
+        } catch {
+            XCTAssertEqual(error as? GatewayTimeoutError, GatewayTimeoutError(context: "shutdown"))
+        }
+        await client.shutdown()
     }
 }

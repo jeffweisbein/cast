@@ -75,6 +75,8 @@ targets:
     settings:
       base:
         TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 45
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         CODE_SIGN_ENTITLEMENTS: Support/Cast-iOS.entitlements
         CAST_APNS_ENVIRONMENT: development
@@ -109,6 +111,8 @@ targets:
       - Sources/ShareSupport
     settings:
       base:
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 45
         PRODUCT_NAME: CastShareExtension
         PRODUCT_BUNDLE_IDENTIFIER: com.besttechie.cast.share
         TARGETED_DEVICE_FAMILY: "1,2"

@@ -67,6 +67,64 @@ final class MainThreadStallProbe: @unchecked Sendable {
 /// no reader data.
 @MainActor
 final class ChatSwitchRenderLatencyTests: XCTestCase {
+
+    // A 1,500-row Markdown rotation misses the whole-history work of tool-heavy chats.
+    func testTypingDuringLiveEventsInLargeToolHistory() async throws {
+        let store = await makeStore()
+        let key = Self.key(0)
+        store.selectedSessionKey = key
+        for _ in 0..<200 where store.messages.count != Self.messagesPerChat {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(store.messages.count, Self.messagesPerChat)
+        var rows: [ChatMessage] = []
+        for i in 0..<90_000 {
+            let slot = i % 18
+            let tool = slot > 0 && slot % 2 == 1 && slot < 17
+            let role = slot == 0 ? "user" : (tool || slot == 17 ? "assistant" : "toolResult")
+            let block = tool ? ChatContentBlock(type: "toolCall", text: nil, thinking: nil,
+                name: "bash", mimeType: nil, fileName: nil, id: "c-\(i)",
+                arguments: AnyCodable(["command": AnyCodable("swift test --filter sample\(i)")]))
+                : ChatContentBlock(type: "text", text: "sample \(i)", thinking: nil, name: nil, mimeType: nil, fileName: nil)
+            rows.append(ChatMessage(id: "row-\(i)", role: role, blocks: [block], timestamp: Double(i)*1000))
+        }
+        store.installOfflineDiagnosticTranscript(rows)
+        self.setReaderIdle(false)
+        let window = host(store, withSidebar: true, withComposer: true)
+        func editor(_ view: NSView) -> MacOSComposerTextView? {
+            if let field = view as? MacOSComposerTextView { return field }
+            for child in view.subviews { if let field = editor(child) { return field } }
+            return nil
+        }
+        try await Task.sleep(for: .milliseconds(600))
+        let field = try XCTUnwrap(editor(try XCTUnwrap(window.contentView)))
+        var expected = ""
+        var worst = 0.0
+        XCTAssertEqual(store.displayedTurn(containing: "row-89999").activity(id: "row-89999")?.records.count, 8)
+        for i in 0..<4 {
+            let event = try JSONDecoder().decode(EventFrame.self, from: JSONSerialization.data(withJSONObject:
+                ["event":"session.message","payload":["sessionKey":key,"message":["id":"live-\(i)",
+                 "role":"assistant","timestamp":91000000+i,"content":[["type":"text","text":"update \(i)"]]]]]))
+            let start = DispatchTime.now().uptimeNanoseconds
+            store.handleEvent(event)
+            try await Task.sleep(for: .milliseconds(35))
+            let late = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 - 35
+            worst = max(worst, late)
+            field.insertText("x", replacementRange: NSRange(location: expected.utf16.count, length: 0))
+            expected.append("x")
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(store.messages.last?.id, "live-\(i)")
+            let turn = store.displayedTurn(containing: "row-89999")
+            XCTAssertNil(turn.activity(id: "row-89999"))
+            XCTAssertEqual(turn.activity(id: "live-\(i)")?.records.count, 8)
+            XCTAssertEqual(store.displayedTurn(containing: "row-89981").activity(id: "row-89981")?.records.count, 8)
+            print("INPUT_LATENCY phase=live90k event=\(i) late_ms=\(late)")
+        }
+        XCTAssertEqual(field.string, expected)
+        XCTAssertEqual(store.draft(forSession: key), expected)
+        XCTAssertEqual(store.messages.count, 90_004)
+        XCTAssertLessThan(worst, 200)
+    }
     struct Sample {
         let round: Int
         let chat: Int
@@ -162,15 +220,15 @@ final class ChatSwitchRenderLatencyTests: XCTestCase {
             TranscriptGrowthPacing.didGrowWindow = originalGrowthObserver
         }
         TranscriptGrowthPacing.didGrowWindow = { [weak self] key, count in
-            if let key, count >= TranscriptWindow.defaultInitialItemCount {
+            if let key, count >= TranscriptWindow.eagerInitialItemCount {
                 self?.completedGrowth.insert(key)
             }
         }
         self.setReaderIdle(true)
     }
 
-    private func host(_ store: ChatStore, withSidebar: Bool = false) -> NSWindow {
-        let chat = ChatView(store: store, allowsSending: false, showsComposer: false)
+    private func host(_ store: ChatStore, withSidebar: Bool = false, withComposer: Bool = false) -> NSWindow {
+        let chat = ChatView(store: store, allowsSending: withComposer, showsComposer: withComposer)
         let view: NSView = withSidebar
             // Transcript first so `scrollView(in:)` (first NSScrollView, depth-first) keeps
             // measuring the transcript, not the sidebar list.
@@ -265,6 +323,65 @@ final class ChatSwitchRenderLatencyTests: XCTestCase {
             Double(sample.settledDocumentHeight), Double(sample.distanceFromBottom)))
     }
 
+    /// Schedule input during expansion, then type again after the chat settles. These are
+    /// main-queue scheduling delays, not a measurement of physical key-to-display time.
+    func testComposerDuringHistoryGrowth() async throws {
+        let store = await makeStore(withArtifacts: true)
+        let window = host(store, withSidebar: true, withComposer: true)
+        func editor(_ view: NSView) -> MacOSComposerTextView? {
+            if let field = view as? MacOSComposerTextView { return field }
+            for child in view.subviews {
+                if let field = editor(child) { return field }
+            }
+            return nil
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let key = Self.key(0)
+        store.selectedSessionKey = key
+        for _ in 0..<200 where store.messages.count != Self.messagesPerChat {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(store.messages.count, Self.messagesPerChat)
+        let field = try XCTUnwrap(editor(try XCTUnwrap(window.contentView)))
+        var expected = ""
+        for phase in ["opening", "settled"] {
+            if phase == "settled" {
+                self.setReaderIdle(true)
+                for _ in 0..<400 where !self.completedGrowth.contains(key) {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                XCTAssertTrue(self.completedGrowth.contains(key))
+                try await Task.sleep(for: .milliseconds(400))
+            }
+            var worst = 0.0
+            for character in "typing while history loads " {
+                let delay = expected.isEmpty ? 100 : 35
+                let start = DispatchTime.now().uptimeNanoseconds
+                try await Task.sleep(for: .milliseconds(delay))
+                let waited = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                worst = max(worst, waited - Double(delay))
+                self.setReaderIdle(false)
+                field.insertText(String(character), replacementRange: NSRange(location: expected.utf16.count, length: 0))
+                expected.append(character)
+            }
+            try await Task.sleep(for: .milliseconds(150))
+            print("INPUT_LATENCY phase=\(phase) max_late_ms=\(worst)")
+            XCTAssertEqual(field.string, expected)
+            XCTAssertEqual(store.draft(forSession: key), expected)
+            XCTAssertLessThan(worst, 200, "Input must not queue behind a large history batch")
+        }
+        // Selection restores the right text, without leaking the previous draft.
+        for (target, draft) in [(Self.key(1), ""), (key, expected)] {
+            store.selectedSessionKey = target
+            for _ in 0..<100 {
+                try await Task.sleep(for: .milliseconds(20))
+                if editor(try XCTUnwrap(window.contentView))?.string == draft { break }
+            }
+            XCTAssertEqual(editor(try XCTUnwrap(window.contentView))?.string, draft)
+            XCTAssertEqual(store.draft(forSession: target), draft)
+        }
+    }
+
     /// Rotating through seven conversations exceeds the five-entry snapshot cache, so every
     /// later round mixes warm restores with evicted disk restores.
     func testRotatingThroughMoreChatsThanTheSnapshotCacheStaysResponsive() async throws {
@@ -293,6 +410,8 @@ final class ChatSwitchRenderLatencyTests: XCTestCase {
         }
         let later = samples.filter { $0.round > 0 }
         func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
+        // A good first-frame/settled ratio can still hide a second-long freeze.
+        XCTAssertLessThan(median(later.map(\.stallMilliseconds)), 350)
         let medianFirstPaint = median(later.map(\.firstPaintMilliseconds))
         let medianSettled = median(later.map(\.settledMilliseconds))
         print(String(
@@ -371,6 +490,8 @@ final class ChatSwitchRenderLatencyTests: XCTestCase {
                        ResultArtifactCounts.index(ledger: store.deliverableLedger.items, reviewed: store.reviewedWork.ids)[last])
         let later = samples.filter { $0.round > 0 }
         func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
+        // A good first-frame/settled ratio can still hide a second-long freeze.
+        XCTAssertLessThan(median(later.map(\.stallMilliseconds)), 350)
         let medianFirstPaint = median(later.map(\.firstPaintMilliseconds))
         let medianSettled = median(later.map(\.settledMilliseconds))
         print(String(format: "CHAT_SWITCH_RESULTS_SUMMARY switches=%d median_stall_ms=%.0f worst_stall_ms=%.0f "

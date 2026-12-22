@@ -145,15 +145,22 @@ struct SideChatInspector: ViewModifier {
     }
     /// The only trailing inspector in the window: Side chat, Result review or one reply's
     /// activity, never two at once.
-    private var anyPresented: Binding<Bool> {
-        Binding(get: { isPresented || store.isResultReviewPresented || store.activityInspectorReplyID != nil },
-                set: {
-                    if !$0 {
-                        isPresented = false
-                        store.isResultReviewPresented = false
-                        store.activityInspectorReplyID = nil
-                    }
-                })
+    var anyPresented: Binding<Bool> {
+        Binding {
+            isPresented || store.isResultReviewPresented || store.activityInspectorReplyID != nil
+        } set: { presented in
+            if presented {
+                // A system-initiated reveal shows Result when no other inspector owns it.
+                // Record the reveal so Done can drive a real true → false transition.
+                if !isPresented, store.activityInspectorReplyID == nil, !store.isResultReviewPresented {
+                    store.presentResultReview()
+                }
+            } else {
+                if isPresented { isPresented = false }
+                if store.isResultReviewPresented { store.presentResultReview(false) }
+                if store.activityInspectorReplyID != nil { store.activityInspectorReplyID = nil }
+            }
+        }
     }
     func body(content: Content) -> some View {
         content.inspector(isPresented: anyPresented) {
@@ -168,8 +175,9 @@ struct SideChatInspector: ViewModifier {
                 } else if let replyID = store.activityInspectorReplyID {
                     ReplyActivityInspector(store: store, replyID: replyID)
                 } else {
-                    ResultReviewInspector(store: store, isPresented: Binding(
-                        get: { store.isResultReviewPresented }, set: { store.isResultReviewPresented = $0 }))
+                    // Result is also the fallback when a side chat has no payload.
+                    // Done must dismiss the same presentation that owns the column.
+                    ResultReviewInspector(store: store, isPresented: anyPresented)
                 }
             }
             .inspectorColumnWidth(min: 320, ideal: 380, max: 560)
