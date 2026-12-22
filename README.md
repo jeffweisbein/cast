@@ -15,21 +15,21 @@ living in a browser tab or terminal.
 
 ## Downloads
 
-**[Download Cast for Mac](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.4/Cast-0.4.0-preview.4-macOS-arm64.zip)** ·
-[Release notes](https://github.com/jeffweisbein/cast/releases/tag/v0.4.0-preview.4) ·
-[SHA-256 checksums](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.4/SHA256SUMS-preview4.txt)
+**[Download Cast for Mac](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.6/Cast-0.4.0-preview.6-macOS-arm64.zip)** ·
+[Release notes](https://github.com/jeffweisbein/cast/releases/tag/v0.4.0-preview.6) ·
+[SHA-256 checksums](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.6/SHA256SUMS-preview6.txt)
 
 | Platform | Available now |
 | --- | --- |
-| **Mac — Apple Silicon, macOS 15+** | Signed and Apple-notarized **0.4.0 (17)** developer preview. Download the ZIP above, unzip, then move Cast.app to Applications. |
+| **Mac — Apple Silicon, macOS 15+** | Signed and Apple-notarized **0.4.0 (46)** developer preview. Download the ZIP above, unzip, then move Cast.app to Applications. |
 | **iPhone / iPad — iOS 26+** | [Build and sign with Xcode](CONTRIBUTING.md). No public TestFlight or App Store download yet. |
 
 Cast needs a running OpenClaw gateway you control; it does not include hosted AI access
 or a gateway. See [Requirements](#requirements).
 
-The public Mac download is preview 4. The source on `main` also includes the newer
-navigation, results and compact typing improvements; these are not yet included in a new
-public binary release.
+Preview 6 includes the updated sidebar, reorderable pins, in-chat results and side chats.
+Mac dictation uses the bundled, vendor-signed Hex helper. Download the speech model
+in Dictation Setup if you want to use it. Updates are manual. [Source for this build](https://github.com/jeffweisbein/cast/tree/v0.4.0-preview.6).
 
 Prefer to build the current source? [Download main](https://github.com/jeffweisbein/cast/archive/refs/heads/main.zip)
 or follow the [build instructions](CONTRIBUTING.md). The source ZIP is not an installable
