@@ -4,36 +4,33 @@
   <img src="Sources/Assets.xcassets/AppIcon.appiconset/icon-mac-256.png" width="112" alt="Cast app icon">
 </p>
 
-<p align="center"><strong>A native command center for OpenClaw on iPhone and Mac.</strong></p>
+<p align="center"><strong>A native command center for OpenClaw on Mac, iPhone, and iPad.</strong></p>
 
 Cast brings conversations from your OpenClaw gateways into one focused Apple-platform app.
 Follow live agent work, search conversations, review approvals, and find shared files without
 living in a browser tab or terminal.
 
-![Cast on macOS, showing the conversation sidebar, a launch-checklist chat, and the message composer](docs/images/cast-macos.png)
-*The real Mac interface with fictional demo conversations. No live workspace or customer data is shown.*
-
 ## Downloads
 
-**[Download Cast for Mac](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.4/Cast-0.4.0-preview.4-macOS-arm64.zip)** ·
-[Release notes](https://github.com/jeffweisbein/cast/releases/tag/v0.4.0-preview.4) ·
-[SHA-256 checksums](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.4/SHA256SUMS-preview4.txt)
-
-| Platform | Available now |
-| --- | --- |
-| **Mac — Apple Silicon, macOS 15+** | Signed and Apple-notarized **0.4.0 (17)** developer preview. Download the ZIP above, unzip, then move Cast.app to Applications. |
-| **iPhone / iPad — iOS 26+** | [Build and sign with Xcode](CONTRIBUTING.md). No public TestFlight or App Store download yet. |
+- **[Download Cast for Mac](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.6/Cast-0.4.0-preview.6-macOS-arm64.zip)** (Apple silicon, macOS 15 or later)
+- **[Get Cast Dispatch for iPhone and iPad on the App Store](https://apps.apple.com/us/app/cast-dispatch/id6832696966)** (iOS or iPadOS 26 or later)
 
 Cast needs a running OpenClaw gateway you control; it does not include hosted AI access
 or a gateway. See [Requirements](#requirements).
 
-The public Mac download is preview 4. The source on `main` also includes the newer
-navigation, results and compact typing improvements; these are not yet included in a new
-public binary release.
+The Mac download is a signed, Apple-notarized preview, **0.4.0 (46)**. Unzip it, quit Cast,
+then drag Cast.app into Applications. Updates are manual.
+
+[Mac release notes](https://github.com/jeffweisbein/cast/releases/tag/v0.4.0-preview.6) ·
+[SHA-256 checksum](https://github.com/jeffweisbein/cast/releases/download/v0.4.0-preview.6/SHA256SUMS-preview6.txt) ·
+[Mac source code](https://github.com/jeffweisbein/cast/tree/v0.4.0-preview.6)
 
 Prefer to build the current source? [Download main](https://github.com/jeffweisbein/cast/archive/refs/heads/main.zip)
 or follow the [build instructions](CONTRIBUTING.md). The source ZIP is not an installable
 app; building requires Xcode 26.3 or newer and XcodeGen.
+
+![Cast on macOS, showing the conversation sidebar, a launch-checklist chat, and the message composer](docs/images/cast-macos.png)
+*The real Mac interface with fictional demo conversations. No live workspace or customer data is shown.*
 
 ## What Cast does
 
